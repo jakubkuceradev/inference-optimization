@@ -1,2 +1,2 @@
 include uv.lock
-include STUDY.md
+include docs/mlplob-study.md
