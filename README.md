@@ -59,6 +59,17 @@ parameter counts, so the smallest models give up little quality.
 The screen uses only development data: FI-2010 days 1 to 5 train and days 6
 and 7 validate. Its F1 scores are not comparable with the test scores above.
 
+### Native C++ AVX2/FMA prototype cuts an 8,396-parameter MLPLOB to 5.6 µs
+
+An exploratory native C++ FP32 prototype (not yet integrated into the packaged
+runners in `src/`) targets a small development-selected MLPLOB (history 16,
+width 32, depth 1, 144 features; 8,396 parameters; 0.8096 validation macro-F1).
+Replacing the ONNX Runtime graph with fused AVX2/FMA linear, GELU, LayerNorm
+and BiN prefix kernels on one pinned CPU core cuts warm batch-one latency from
+28.4 µs median / 48.5 µs p99 to 5.64 µs median / 7.58 µs p99 (5.47 / 7.42 µs
+with refined reciprocal normalization), while passing full-validation numerical
+gates with unchanged predictions across all 72,568 validation windows.
+
 ### Native tree inference takes 0.1 to 42 µs, at a large accuracy cost
 
 The comparators run inside a C++ loop through each library's native API, with
