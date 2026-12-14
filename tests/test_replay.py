@@ -9,6 +9,7 @@ import tempfile
 import unittest
 
 from inference_baselines.common import digest
+from inference_baselines.locking import activity
 from inference_baselines.replay.report import Observation, fifo, paced_requests, summary
 
 
@@ -32,6 +33,18 @@ class ReplayTest(unittest.TestCase):
         messages.write_text("".join(f"{time},1,1,1,100,1\n" for time in timestamps))
         book.write_text("".join(",".join(map(str, [price, 1, 90, 1] * 10)) + "\n" for price in prices))
         return "--messages", messages, "--book", book
+
+    def test_cli_bulk_work_respects_an_active_measurement_lock(self):
+        source = self.source(["34200", "34201"], [100, 101])
+        with activity(measurement=True):
+            for args in (("prepare", *source), ("report", "--run", self.root / "missing"),
+                         ("run", "--trace", self.root / "missing",
+                          "--cpu", min(os.sched_getaffinity(0)))):
+                with self.subTest(command=args[0]):
+                    output = self.root / f"{args[0]}-blocked"
+                    result = self.cli(*args, "--output", output, succeeds=False)
+                    self.assertIn("activity is locked", result.stderr)
+                    self.assertFalse(output.exists())
 
     def test_prepare_preserves_ns_and_coalesces_final_state(self):
         source = self.source(["34200.0", "34200.000000001", "34200.000000001",
@@ -119,7 +132,10 @@ class ReplayTest(unittest.TestCase):
         self.assertEqual(digest(report / "requests.csv.gz"), digest(again / "requests.csv.gz"))
         self.assertEqual(digest(report / "summary.json"), digest(again / "summary.json"))
 
-        raw = run / "r0-busy-mlp-detail.bin"
+        manifest = json.loads((run / "run.json").read_text())
+        self.assertIn("r0-busy-back-to-back-mlp-detail.bin",
+                      {job["file"] for job in manifest["jobs"]})
+        raw = run / "r0-busy-paced-mlp-detail.bin"
         data = raw.read_bytes()
         raw.write_bytes(bytes([data[0] ^ 1]) + data[1:])
         error = self.cli("report", "--run", run, "--output", self.root / "tampered", succeeds=False)

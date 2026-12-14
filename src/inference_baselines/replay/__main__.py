@@ -3,6 +3,7 @@ from pathlib import Path
 import subprocess
 
 from ..common import external
+from ..locking import activity
 from .report import report
 from .run import run
 from .trace import prepare
@@ -35,12 +36,14 @@ def main():
     try:
         output = external(args.output)
         if args.command == "prepare":
-            prepare(output, args.archive, args.messages, args.book)
+            with activity():
+                prepare(output, args.archive, args.messages, args.book)
         elif args.command == "run":
             run(external(args.trace), output, args.cpu, args.repeats, args.warmup,
                 args.window_ms, args.lead_in_ms)
         else:
-            report(external(args.run), output)
+            with activity():
+                report(external(args.run), output)
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
         parser.exit(1, f"inference-replay: {error}\n")
 

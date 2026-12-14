@@ -68,8 +68,7 @@ struct Mlp {
         }
     }
 
-    std::uint64_t evaluate(const Input& source) const {
-        Input input = source;
+    std::uint64_t evaluate(const Input& input) const {
         std::array<float, hidden_width> hidden;
         for (std::size_t i = 0; i < hidden.size(); ++i) {
             float sum = 0;
@@ -150,7 +149,9 @@ int main(int argc, char** argv) {
         const auto warmup = number(argv[7]);
         volatile std::uint64_t warmup_sink = 0;
         for (std::uint64_t i = 0; i < warmup; ++i) {
-            warmup_sink = evaluate(model, inputs[i % inputs.size()]);
+            const Input prepared = inputs[i % inputs.size()];
+            asm volatile("" : : "m"(prepared) : "memory");
+            warmup_sink = evaluate(model, prepared);
         }
         (void)warmup_sink;
         std::vector<Record> records(arrivals.size());
@@ -168,8 +169,11 @@ int main(int argc, char** argv) {
                 }
             }
             record.start = start - origin;
+            const Input prepared = inputs[i];
+            // Materialize the prepared buffer before sampling model start.
+            asm volatile("" : : "m"(prepared) : "memory");
             record.model_start = stamps == "detail" ? now() - origin : record.start;
-            record.decision = evaluate(model, inputs[i]);
+            record.decision = evaluate(model, prepared);
             record.decision_time = now() - origin;
             record.occupied_until = stamps == "detail" ? now() - origin : record.decision_time;
         }

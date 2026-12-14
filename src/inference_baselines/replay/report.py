@@ -216,7 +216,9 @@ def report(root, output):
                     first, stop = window["first"], window["stop"]
                     lead_count = window["scored"] - first
                     segment_arrivals = arrivals[first:stop]
-                    segment_service = service[first:stop]
+                    matched = next(job for job in jobs if job["segment"] == name
+                                   and job["mode"] == "back-to-back")
+                    segment_service = read_records(root, matched, status["record_sha256"], segment_arrivals)
                     offline = fifo(segment_arrivals, segment_service)
                     with_bookkeeping = fifo(segment_arrivals, segment_service, include_bookkeeping=True)
                     offline_tails.extend(row.latency_ns for row in offline[lead_count:])
@@ -234,7 +236,7 @@ def report(root, output):
                         },
                     }
                     for job in jobs:
-                        if job["segment"] != name:
+                        if job["segment"] != name or job["mode"] != "paced":
                             continue
                         captured = read_records(root, job, status["record_sha256"], segment_arrivals)
                         requests = paced_requests(segment_arrivals, captured)
@@ -261,6 +263,7 @@ def report(root, output):
                 "quantile": "nearest rank; compare median absolute difference within paired repeats",
                 "scope": "validation applies to the selected segments on this host",
                 "offline": "prior decision completion advances the primary FIFO",
+                "pairing": "paced and back-to-back jobs share the same segment inputs and warm-up",
                 "offline_with_worker_bookkeeping": "sensitivity variant advances FIFO at recorded worker release",
                 "reduced_stamps": "start and completion only; model start and occupancy are proxies",
                 "queue_ns": "total arrival-to-start delay; prior work and residual dispatch delay are recorded separately",

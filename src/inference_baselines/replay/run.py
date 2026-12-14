@@ -31,6 +31,11 @@ def environment(cpu):
         "worker_threads": 1,
         "clock": "C++ steady_clock (Linux monotonic), nanoseconds from native run origin",
         "governor": read_setting(base / "cpufreq/scaling_governor"),
+        "frequency_driver": read_setting(base / "cpufreq/scaling_driver"),
+        "scaling_min_khz": read_setting(base / "cpufreq/scaling_min_freq"),
+        "scaling_max_khz": read_setting(base / "cpufreq/scaling_max_freq"),
+        "boost": read_setting("/sys/devices/system/cpu/cpufreq/boost"),
+        "intel_pstate_no_turbo": read_setting("/sys/devices/system/cpu/intel_pstate/no_turbo"),
         "smt_siblings": read_setting(base / "topology/thread_siblings_list"),
         "isolated_cpus": read_setting("/sys/devices/system/cpu/isolated"),
         "nohz_full": read_setting("/sys/devices/system/cpu/nohz_full"),
@@ -58,6 +63,7 @@ def planned_jobs(segments, count, repeats):
     for repeat in range(repeats):
         configurations = [("full", "back-to-back", "mlp", "detail")]
         for name in segments:
+            configurations.append((name, "back-to-back", "mlp", "detail"))
             configurations.extend((name, "paced", backend, stamps)
                                   for backend, stamps in (("mlp", "detail"), ("mlp", "reduced"),
                                                           ("empty", "detail")))
@@ -66,12 +72,17 @@ def planned_jobs(segments, count, repeats):
         for name, mode, backend, stamps in configurations[shift:] + configurations[:shift]:
             yield {
                 "repeat": repeat, "segment": name, "mode": mode, "backend": backend,
-                "stamps": stamps, "file": f"r{repeat}-{name}-{backend}-{stamps}.bin",
+                "stamps": stamps, "file": f"r{repeat}-{name}-{mode}-{backend}-{stamps}.bin",
                 "scheduled": sizes[name],
             }
 
 
 def run(trace, output, cpu, repeats, warmup, window_ms, lead_in_ms):
+    with activity(measurement=True):
+        capture(trace, output, cpu, repeats, warmup, window_ms, lead_in_ms)
+
+
+def capture(trace, output, cpu, repeats, warmup, window_ms, lead_in_ms):
     if cpu not in os.sched_getaffinity(0):
         raise ValueError(f"CPU {cpu} is outside the process affinity set")
     if repeats < 3 or warmup < 1 or window_ms < 1 or lead_in_ms < 0:
@@ -107,26 +118,24 @@ def run(trace, output, cpu, repeats, warmup, window_ms, lead_in_ms):
         windows = {"full": {"first": 0, "stop": len(arrivals)}, **segments}
         jobs = list(planned_jobs(segments, len(arrivals), repeats))
         manifest["jobs"] = jobs
-        with activity():
-            manifest["worker"] = build_worker(output)
+        manifest["worker"] = build_worker(output)
         write_json(output / "run.json", manifest)
         records = {}
-        with activity(measurement=True):
-            for job in jobs:
-                name, filename = job["segment"], job["file"]
-                raw = output / filename
-                temporary = raw.with_suffix(".partial")
-                window = windows[name]
-                subprocess.run([
-                    str(output / "replay-worker"), str(output / "schedule.bin"), str(temporary),
-                    job["mode"], job["backend"], job["stamps"], str(cpu), str(warmup),
-                    str(window["first"]), str(window["stop"]),
-                ], check=True)
-                if temporary.stat().st_size != RECORD.size * job["scheduled"]:
-                    raise ValueError(f"worker returned an incomplete capture for {filename}")
-                temporary.rename(raw)
-                records[filename] = digest(raw)
-                completed += 1
+        for job in jobs:
+            name, filename = job["segment"], job["file"]
+            raw = output / filename
+            temporary = raw.with_suffix(".partial")
+            window = windows[name]
+            subprocess.run([
+                str(output / "replay-worker"), str(output / "schedule.bin"), str(temporary),
+                job["mode"], job["backend"], job["stamps"], str(cpu), str(warmup),
+                str(window["first"]), str(window["stop"]),
+            ], check=True)
+            if temporary.stat().st_size != RECORD.size * job["scheduled"]:
+                raise ValueError(f"worker returned an incomplete capture for {filename}")
+            temporary.rename(raw)
+            records[filename] = digest(raw)
+            completed += 1
         write_json(status, {"status": "completed", "completed_jobs": completed,
                             "record_sha256": records, "run_sha256": digest(output / "run.json")})
     except (Exception, KeyboardInterrupt) as error:
