@@ -184,9 +184,14 @@ with lock(sys.argv[1]) as lease:
         source = self.source(["34200.0001", "34200.0002", "34200.000200001",
                               "34200.0021", "34200.0022", "34200.0041"],
                              [100, 101, 102, 103, 104, 105])
+        checkout = self.root / "input-checkout"
+        subprocess.run(["git", "init", "--quiet", str(checkout)], check=True,
+                       capture_output=True, timeout=10)
         self.cli("prepare", *source, "--output", trace)
+        trace = trace.rename(checkout / trace.name)
         self.cli("run", "--trace", trace, "--output", run, "--cpu", min(os.sched_getaffinity(0)),
                  "--window-ms", 1, "--lead-in-ms", 1)
+        run = run.rename(checkout / run.name)
         self.cli("report", "--run", run, "--output", report)
         summary = json.loads((report / "summary.json").read_text())
         self.assertEqual(summary["full_session_offline"][0]["count"], 5)

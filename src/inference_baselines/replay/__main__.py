@@ -20,7 +20,7 @@ def main():
     importer.add_argument("--output", required=True)
 
     benchmark = commands.add_parser("run", help="measure one CPU FIFO replay experiment")
-    benchmark.add_argument("--trace", required=True)
+    benchmark.add_argument("--trace", required=True, type=Path)
     benchmark.add_argument("--output", required=True)
     benchmark.add_argument("--cpu", required=True, type=int)
     benchmark.add_argument("--repeats", type=int, default=3)
@@ -29,7 +29,7 @@ def main():
     benchmark.add_argument("--lead-in-ms", type=int, default=1000)
 
     reporter = commands.add_parser("report", help="regenerate results from saved captures")
-    reporter.add_argument("--run", required=True)
+    reporter.add_argument("--run", required=True, type=Path)
     reporter.add_argument("--output", required=True)
 
     args = parser.parse_args()
@@ -39,11 +39,11 @@ def main():
             with activity():
                 prepare(output, args.archive, args.messages, args.book)
         elif args.command == "run":
-            run(external(args.trace), output, args.cpu, args.repeats, args.warmup,
+            run(args.trace.expanduser().resolve(), output, args.cpu, args.repeats, args.warmup,
                 args.window_ms, args.lead_in_ms)
         else:
             with activity():
-                report(external(args.run), output)
+                report(args.run.expanduser().resolve(), output)
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
         parser.exit(1, f"inference-replay: {error}\n")
 
