@@ -174,22 +174,25 @@ def load_trace(root):
     return metadata, arrivals
 
 
-def select_segments(arrivals, window_ns, lead_ns):
-    """Choose the densest window and one in the lower activity quartile."""
+def select_segments(arrivals, window_ns, lead_ns, *, busy_only=False):
+    """Choose the densest window and, by default, up to three quiet windows."""
     windows = {}
     for arrival in arrivals:
         bucket = min(arrival, SESSION_NS - 1) // window_ns
         windows[bucket] = windows.get(bucket, 0) + 1
-    if len(windows) < 2:
+    if not windows:
+        raise ValueError("need a nonempty replay window")
+    if len(windows) < 2 and not busy_only:
         raise ValueError("need at least two nonempty validation windows; reduce --window-ms")
     busy = min(windows, key=lambda bucket: (-windows[bucket], bucket))
-    quiet_candidates = sorted((bucket for bucket in windows if bucket != busy),
-                              key=lambda bucket: (windows[bucket], bucket))
-    quartile = (len(quiet_candidates) - 1) // 4
-    quiet_count = windows[quiet_candidates[quartile]]
-    nearby = sorted(quiet_candidates, key=lambda bucket: (abs(windows[bucket] - quiet_count), bucket))
-    selected = [("busy", busy), *((f"quiet-{index}", bucket)
-                                  for index, bucket in enumerate(nearby[:3], 1))]
+    selected = [("busy", busy)]
+    if not busy_only:
+        quiet_candidates = sorted((bucket for bucket in windows if bucket != busy),
+                                  key=lambda bucket: (windows[bucket], bucket))
+        quartile = (len(quiet_candidates) - 1) // 4
+        quiet_count = windows[quiet_candidates[quartile]]
+        nearby = sorted(quiet_candidates, key=lambda bucket: (abs(windows[bucket] - quiet_count), bucket))
+        selected.extend((f"quiet-{index}", bucket) for index, bucket in enumerate(nearby[:3], 1))
     segments = {}
     for name, bucket in selected:
         start = bucket * window_ns

@@ -28,6 +28,19 @@ def main():
     benchmark.add_argument("--window-ms", type=int, default=1000)
     benchmark.add_argument("--lead-in-ms", type=int, default=1000)
 
+    kraken = commands.add_parser("run-kraken", help="time one trained Kraken MLP on two native CPU backends")
+    kraken.add_argument("--trace", required=True, type=Path)
+    kraken.add_argument("--data", required=True, type=Path)
+    kraken.add_argument("--model-run", required=True, type=Path)
+    kraken.add_argument("--recipe", required=True)
+    kraken.add_argument("--output", required=True)
+    kraken.add_argument("--cpu", required=True, type=int)
+    kraken.add_argument("--repeats", type=int, default=3)
+    kraken.add_argument("--warmup", type=int, default=200)
+    kraken.add_argument("--window-ms", type=int, default=1000)
+    kraken.add_argument("--lead-in-ms", type=int, default=1000)
+    kraken.add_argument("--ort-include", type=Path)
+
     reporter = commands.add_parser("report", help="regenerate results from saved captures")
     reporter.add_argument("--run", required=True, type=Path)
     reporter.add_argument("--output", required=True)
@@ -41,6 +54,10 @@ def main():
         elif args.command == "run":
             run(args.trace.expanduser().resolve(), output, args.cpu, args.repeats, args.warmup,
                 args.window_ms, args.lead_in_ms)
+        elif args.command == "run-kraken":
+            from .kraken import run_kraken
+
+            run_kraken(args, output)
         else:
             with activity():
                 report(args.run.expanduser().resolve(), output)

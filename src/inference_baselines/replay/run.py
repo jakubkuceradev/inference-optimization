@@ -51,7 +51,8 @@ def build_worker(output):
                str(source), "-o", str(binary)]
     subprocess.run(command, check=True)
     return {
-        "source_sha256": digest(source), "binary_sha256": digest(binary),
+        "source_sha256": digest(source), "loop_sha256": digest(source.with_name("replay_loop.h")),
+        "binary_sha256": digest(binary),
         "compiler": subprocess.check_output([*compiler, "--version"], text=True).splitlines()[0],
         "command": command,
     }

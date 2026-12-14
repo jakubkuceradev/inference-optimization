@@ -37,6 +37,15 @@ class ReplayTest(unittest.TestCase):
         book.write_text("".join(",".join(map(str, [price, 1, 90, 1] * 10)) + "\n" for price in prices))
         return "--messages", messages, "--book", book
 
+    def test_busy_only_selection_accepts_one_nonempty_window(self):
+        from inference_baselines.replay.trace import select_segments
+
+        arrivals = [1000, 1000, 1050]
+        window = select_segments(arrivals, 100, 0, busy_only=True)["busy"]
+        self.assertEqual((window["first"], window["scored"], window["stop"]), (0, 0, 3))
+        with self.assertRaisesRegex(ValueError, "at least two"):
+            select_segments(arrivals, 100, 0)
+
     def test_cli_bulk_work_respects_an_active_measurement_lock(self):
         source = self.source(["34200", "34201"], [100, 101])
         with activity(measurement=True):

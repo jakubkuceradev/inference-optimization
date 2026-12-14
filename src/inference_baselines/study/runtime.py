@@ -16,13 +16,25 @@ class Unsupported(RuntimeError):
     pass
 
 
-def export(model, shape, directory):
+def export(model, shape, directory, output_name="logits"):
     import onnx
     directory = Path(directory); directory.mkdir(parents=True,exist_ok=True)
     path = directory/"model.onnx"
-    torch.onnx.export(model,torch.randn(shape),path,dynamo=False,input_names=["input"],output_names=["logits"],opset_version=18)
+    torch.onnx.export(model,torch.randn(shape),path,dynamo=False,input_names=["input"],output_names=[output_name],opset_version=18)
     onnx.checker.check_model(onnx.load(path))
     return path
+
+
+def ort_paths(include=None):
+    import onnxruntime as ort
+
+    include = Path(include or os.environ.get("ORT_INCLUDE_DIR", "/nonexistent"))
+    if not (include/"onnxruntime_cxx_api.h").exists():
+        raise Unsupported("Native ORT requires ORT_INCLUDE_DIR or --ort-include (matching official ORT headers)")
+    libraries = list((Path(ort.__file__).parent/"capi").glob("libonnxruntime.so*"))
+    if not libraries: raise Unsupported("ONNX Runtime shared library unavailable")
+    library = sorted(libraries,key=lambda p:len(p.name))[-1].resolve()
+    return include.resolve(), library
 
 
 class NativeORT:
@@ -31,12 +43,7 @@ class NativeORT:
         import onnxruntime as ort
         self.shape = (1,config["history"],config["features"])
         directory = Path(directory); directory.mkdir(parents=True,exist_ok=True)
-        include = Path(include or os.environ.get("ORT_INCLUDE_DIR", "/nonexistent"))
-        if not (include/"onnxruntime_cxx_api.h").exists():
-            raise Unsupported("Native ORT requires ORT_INCLUDE_DIR or --ort-include (matching official ORT headers)")
-        libraries = list((Path(ort.__file__).parent/"capi").glob("libonnxruntime.so*"))
-        if not libraries: raise Unsupported("ONNX Runtime shared library unavailable")
-        library = sorted(libraries,key=lambda p:len(p.name))[-1].resolve()
+        include, library = ort_paths(include)
         path = export(model,self.shape,directory)
         source = Path(__file__).parents[1]/"native/study_ort.cpp"
         target = directory/"study-ort.so"
