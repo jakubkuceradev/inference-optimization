@@ -16,6 +16,11 @@ from .archive import MARKET, TOLERANCE, ledger_objects, ns, snapshots
 ROLES = ("train", "validation")
 FEATURES = tuple(f"{side}_{rank}_{field}" for side in ("bid", "ask") for rank in range(1, 11)
                  for field in ("price_offset_bps", "log1p_quantity_btc"))
+TEMPORAL_FEATURES = ("delta_mid_bps", "log1p_dt_ms")
+
+
+def feature_names(temporal_features=False):
+    return FEATURES + TEMPORAL_FEATURES if temporal_features else FEATURES
 SNAPSHOT = np.dtype([("time", "<i8"), ("segment", "<i8"), ("mid", "<f8"),
                      ("x", "<f4", (len(FEATURES),))])
 TARGET = np.dtype([("row", "<i8"), ("id", "<i8"), ("endpoint", "<i8"), ("target_bps", "<f8")])
@@ -190,9 +195,11 @@ def targets(shard, history, horizon, path, cap=None):
     return result, {"eligible": total, "retained": count, "ineligible": len(shard) - total}
 
 
-def normalization(shard, index, history):
+def normalization(shard, index, history, temporal_features=False):
     count = 0
     mean = moment = np.zeros(len(FEATURES))
+    t_count = 0
+    t_mean = t_moment = np.zeros(len(TEMPORAL_FEATURES))
     previous_end = 0
     for start in range(0, len(index), CHUNK):
         rows = index["row"][start:start + CHUNK]
@@ -204,29 +211,61 @@ def normalization(shard, index, history):
         for low, high in zip(starts[np.r_[True, starts[1:] > ends[:-1]]],
                              ends[np.r_[starts[1:] > ends[:-1], True]], strict=True):
             for begin in range(int(low), int(high), CHUNK):
-                values = shard["x"][begin:min(begin + CHUNK, high)].astype(np.float64)
+                stop = min(begin + CHUNK, int(high))
+                values = shard["x"][begin:stop].astype(np.float64)
                 size = len(values)
                 sample_mean = values.mean(axis=0)
                 delta = sample_mean - mean
                 moment = moment + ((values - sample_mean) ** 2).sum(axis=0) + delta**2 * count * size / (count + size)
                 mean = mean + delta * size / (count + size)
                 count += size
+                if temporal_features and stop - begin > 1:
+                    same = shard["segment"][begin + 1:stop] == shard["segment"][begin:stop - 1]
+                    if same.any():
+                        mids = shard["mid"][begin:stop]
+                        times = shard["time"][begin:stop]
+                        d_mid = (10000.0 * np.log(mids[1:] / mids[:-1]))[same]
+                        dt_ms = np.log1p(np.maximum(0.0, (times[1:] - times[:-1]) / 1e6))[same]
+                        t_vals = np.column_stack((d_mid, dt_ms))
+                        t_size = len(t_vals)
+                        t_sample_mean = t_vals.mean(axis=0)
+                        t_delta = t_sample_mean - t_mean
+                        t_moment = (t_moment + ((t_vals - t_sample_mean) ** 2).sum(axis=0)
+                                    + t_delta**2 * t_count * t_size / (t_count + t_size))
+                        t_mean = t_mean + t_delta * t_size / (t_count + t_size)
+                        t_count += t_size
     scale = np.sqrt(moment / count)
-    return {"features": FEATURES, "mean": mean.tolist(), "scale": np.where(scale == 0, 1, scale).tolist(),
-            "snapshot_count": count}
+    if temporal_features:
+        t_scale = np.sqrt(np.maximum(0.0, t_moment) / t_count) if t_count > 0 else np.ones(len(TEMPORAL_FEATURES))
+        t_scale = np.where(t_scale < 1e-12, 1.0, t_scale)
+        mean = np.concatenate((mean, t_mean))
+        scale = np.concatenate((scale, t_scale))
+    return {"features": feature_names(temporal_features), "mean": mean.tolist(),
+            "scale": np.where(scale == 0, 1, scale).tolist(), "snapshot_count": count}
 
 
 class Windows:
-    def __init__(self, shard, targets, normalizer, history):
+    def __init__(self, shard, targets, normalizer, history, temporal_features=False):
         self.shard = shard
         self.targets = targets
         self.history = history
+        self.temporal_features = temporal_features
         self.offset = np.arange(1 - history, 1)
         self.mean = np.asarray(normalizer["mean"])
         self.scale = np.asarray(normalizer["scale"])
 
     def raw(self, selection):
-        return self.shard["x"][self.targets["row"][selection, None] + self.offset]
+        rows = self.targets["row"][selection, None] + self.offset
+        base = self.shard["x"][rows]
+        if not self.temporal_features:
+            return base
+        extra = np.zeros((len(rows), self.history, len(TEMPORAL_FEATURES)), dtype=np.float32)
+        if self.history > 1:
+            mids = self.shard["mid"][rows]
+            times = self.shard["time"][rows]
+            extra[:, 1:, 0] = (10000.0 * np.log(mids[:, 1:] / mids[:, :-1])).astype(np.float32)
+            extra[:, 1:, 1] = np.log1p(np.maximum(0.0, (times[:, 1:] - times[:, :-1]) / 1e6)).astype(np.float32)
+        return np.concatenate((base, extra), axis=2)
 
     def batch(self, selection):
         return standardize(self.raw(selection), self.mean, self.scale), self.targets["target_bps"][selection]

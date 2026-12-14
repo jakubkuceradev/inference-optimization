@@ -43,22 +43,23 @@ def shuffled_batches(size, batch_size, rng, deadline):
 
 class Ridge:
     @staticmethod
-    def validate(recipe):
-        if recipe["device"] != "cpu" or recipe["history"] * len(FEATURES) > 2048:
-            raise ValueError("Pilot ridge needs CPU and at most 2048 flattened features")
+    def validate(recipe, n_features=len(FEATURES)):
+        if recipe["device"] != "cpu" or recipe["history"] * n_features > 4096:
+            raise ValueError("Pilot ridge needs CPU and at most 4096 flattened features")
         alpha = float(recipe["parameters"]["alpha"])
         if not np.isfinite(alpha) or alpha <= 0:
             raise ValueError("Ridge alpha must be positive and finite")
 
-    def __init__(self, recipe, state=None):
+    def __init__(self, recipe, state=None, n_features=len(FEATURES)):
         self.recipe = recipe
         self.state = state
+        self.n_features = n_features
         self.alpha = float(recipe["parameters"]["alpha"])
 
     def fit(self, train, validation, validation_mse, deadline):
         if monotonic() >= deadline:
             return Fit(None, "budget-stopped", {"training_windows_processed": 0})
-        dimension = train.history * len(FEATURES) + 1
+        dimension = train.history * self.n_features + 1
         gram = np.zeros((dimension, dimension))
         rhs = np.zeros(dimension)
         seen = 0
@@ -86,15 +87,20 @@ class Ridge:
 
 
 class TorchRegressor:
-    def __init__(self, recipe, state=None):
+    def __init__(self, recipe, state=None, n_features=len(FEATURES)):
         self.recipe = recipe
+        self.n_features = n_features
         self.learning_rate = learning_rate(recipe)
         self.weight_decay = weight_decay(recipe)
+        self.lr_schedule = lr_schedule(recipe)
+        self.grad_clip = grad_clip(recipe)
+        self.loss_name, self.huber_delta = loss_spec(recipe)
+        self.dropout = dropout_rate(recipe)
         torch.manual_seed(recipe["seed"])
         self.device = recipe["device"]
         if self.device == "cuda" and not torch.cuda.is_available():
             raise ValueError("Requested training device CUDA is unavailable")
-        self.model = self.build(recipe).to(self.device)
+        self.model = self.build(recipe, n_features=n_features).to(self.device)
         if state is not None:
             self.model.load_state_dict({key: torch.from_numpy(value) for key, value in state.items()})
 
@@ -107,6 +113,9 @@ class TorchRegressor:
                                           weight_decay=self.weight_decay)
         else:
             optimizer = torch.optim.Adam(self.model.parameters(), lr=self.learning_rate)
+        scheduler = (torch.optim.lr_scheduler.CosineAnnealingLR(
+            optimizer, T_max=self.recipe["epochs"], eta_min=self.learning_rate * 0.01)
+            if self.lr_schedule == "cosine" else None)
         rng = np.random.default_rng(self.recipe["seed"])
         best_mse = float("inf")
         batch_size = self.recipe["batch_size"]
@@ -121,12 +130,20 @@ class TorchRegressor:
                 optimizer.zero_grad(set_to_none=True)
                 prediction = self.model(torch.from_numpy(x).to(self.device)).flatten()
                 expected = torch.as_tensor(y, dtype=torch.float32, device=self.device)
-                loss = torch.nn.functional.mse_loss(prediction, expected)
+                if self.loss_name == "huber":
+                    loss = torch.nn.functional.huber_loss(prediction, expected, delta=self.huber_delta)
+                else:
+                    loss = torch.nn.functional.mse_loss(prediction, expected)
                 if not bool(torch.isfinite(loss)):
                     raise ValueError("Nonfinite neural training loss")
-                training_sse += loss.detach() * len(y)
+                with torch.no_grad():
+                    training_sse += torch.nn.functional.mse_loss(prediction, expected, reduction="sum").to(torch.float64)
                 loss.backward()
+                if self.grad_clip is not None:
+                    torch.nn.utils.clip_grad_norm_(self.model.parameters(), self.grad_clip)
                 optimizer.step()
+            if scheduler is not None:
+                scheduler.step()
             if monotonic() >= deadline:
                 return best
             mse = validation_mse(self.predict, deadline)
@@ -174,6 +191,49 @@ def weight_decay(recipe):
     return decay
 
 
+def lr_schedule(recipe):
+    schedule = recipe["parameters"].get("lr_schedule", "constant")
+    if schedule not in ("constant", "cosine"):
+        raise ValueError(f"Unsupported lr_schedule: {schedule}")
+    return schedule
+
+
+def grad_clip(recipe):
+    clip = recipe["parameters"].get("grad_clip")
+    if clip is None:
+        return None
+    clip = float(clip)
+    if not np.isfinite(clip) or clip <= 0:
+        raise ValueError("grad_clip must be positive and finite")
+    return clip
+
+
+def loss_spec(recipe):
+    name = recipe["parameters"].get("loss", "mse")
+    if name not in ("mse", "huber"):
+        raise ValueError(f"Unsupported loss: {name}")
+    delta = float(recipe["parameters"].get("huber_delta", 0.5))
+    if not np.isfinite(delta) or delta <= 0:
+        raise ValueError("huber_delta must be positive and finite")
+    return name, delta
+
+
+def dropout_rate(recipe):
+    rate = float(recipe["parameters"].get("dropout", 0.0))
+    if not np.isfinite(rate) or not 0.0 <= rate < 0.9:
+        raise ValueError("dropout must be in [0.0, 0.9)")
+    return rate
+
+
+def validate_neural_options(recipe):
+    learning_rate(recipe)
+    weight_decay(recipe)
+    lr_schedule(recipe)
+    grad_clip(recipe)
+    loss_spec(recipe)
+    dropout_rate(recipe)
+
+
 def integer_parameter(recipe, name, minimum, maximum):
     value = recipe["parameters"][name]
     if type(value) is not int or not minimum <= value <= maximum:
@@ -183,26 +243,29 @@ def integer_parameter(recipe, name, minimum, maximum):
 
 class MLP(TorchRegressor):
     @staticmethod
-    def validate(recipe):
+    def validate(recipe, n_features=len(FEATURES)):
         width = integer_parameter(recipe, "width", 1, 4_000_000)
-        parameters = (recipe["history"] * len(FEATURES) + 2) * width + 1
+        parameters = (recipe["history"] * n_features + 2) * width + 1
         if parameters > 4_000_000 or recipe["batch_size"] * width > 16_000_000:
             raise ValueError("Pilot MLP allows at most 4M parameters and 16M hidden activations per batch")
-        learning_rate(recipe)
-        weight_decay(recipe)
+        validate_neural_options(recipe)
 
     @staticmethod
-    def build(recipe):
+    def build(recipe, n_features=len(FEATURES)):
         width = recipe["parameters"]["width"]
-        return torch.nn.Sequential(
-            torch.nn.Flatten(), torch.nn.Linear(recipe["history"] * len(FEATURES), width),
-            torch.nn.ReLU(), torch.nn.Linear(width, 1),
-        )
+        drop = dropout_rate(recipe)
+        layers = [
+            torch.nn.Flatten(), torch.nn.Linear(recipe["history"] * n_features, width),
+            torch.nn.ReLU(),
+        ]
+        if drop > 0:
+            layers.append(torch.nn.Dropout(drop))
+        layers.append(torch.nn.Linear(width, 1))
+        return torch.nn.Sequential(*layers)
 
 
 def sequence_shape(recipe, minimum_width=1):
-    learning_rate(recipe)
-    weight_decay(recipe)
+    validate_neural_options(recipe)
     width = integer_parameter(recipe, "width", minimum_width, 128)
     layers = integer_parameter(recipe, "layers", 1, 6)
     if recipe["history"] > 256:
@@ -214,21 +277,21 @@ def sequence_shape(recipe, minimum_width=1):
 
 class Mixer(TorchRegressor):
     @staticmethod
-    def validate(recipe):
+    def validate(recipe, n_features=len(FEATURES)):
         sequence_shape(recipe, minimum_width=8)
         if recipe["history"] < 8:
             raise ValueError("MLPLOB requires at least eight history steps to retain variation after compression")
 
     @staticmethod
-    def build(recipe):
+    def build(recipe, n_features=len(FEATURES)):
         p = recipe["parameters"]
-        return MLPLOB(p["width"], p["layers"], recipe["history"], len(FEATURES),
-                      "KRAKEN", output_dim=1, feature_std_floor=1e-4)
+        return MLPLOB(p["width"], p["layers"], recipe["history"], n_features,
+                      "KRAKEN", output_dim=1, feature_std_floor=1e-4, dropout=dropout_rate(recipe))
 
 
 class TCN(TorchRegressor):
     @staticmethod
-    def validate(recipe):
+    def validate(recipe, n_features=len(FEATURES)):
         width, layers = sequence_shape(recipe)
         kernel = integer_parameter(recipe, "kernel_size", 2, 7)
         padded_steps = recipe["history"] * layers + (kernel - 1) * (2**layers - 1)
@@ -236,25 +299,26 @@ class TCN(TorchRegressor):
             raise ValueError("TCN exceeds the pilot padded activation budget")
 
     @staticmethod
-    def build(recipe):
+    def build(recipe, n_features=len(FEATURES)):
         p = recipe["parameters"]
-        return TemporalConvNet(p["width"], p["layers"], p["kernel_size"])
+        return TemporalConvNet(p["width"], p["layers"], p["kernel_size"],
+                               input_dim=n_features, dropout=dropout_rate(recipe))
 
 
 class GRU(TorchRegressor):
     @staticmethod
-    def validate(recipe):
+    def validate(recipe, n_features=len(FEATURES)):
         sequence_shape(recipe)
 
     @staticmethod
-    def build(recipe):
+    def build(recipe, n_features=len(FEATURES)):
         p = recipe["parameters"]
-        return WindowGRU(p["width"], p["layers"])
+        return WindowGRU(p["width"], p["layers"], input_dim=n_features, dropout=dropout_rate(recipe))
 
 
 class TLOB(TorchRegressor):
     @staticmethod
-    def validate(recipe):
+    def validate(recipe, n_features=len(FEATURES)):
         width, layers = sequence_shape(recipe, minimum_width=8)
         history = recipe["history"]
         heads = integer_parameter(recipe, "heads", 1, 8)
@@ -264,9 +328,10 @@ class TLOB(TorchRegressor):
             raise ValueError("TLOB exceeds the pilot attention budget")
 
     @staticmethod
-    def build(recipe):
+    def build(recipe, n_features=len(FEATURES)):
         p = recipe["parameters"]
-        return DualAxisTLOB(recipe["history"], p["width"], p["layers"], p["heads"])
+        return DualAxisTLOB(recipe["history"], p["width"], p["layers"], p["heads"],
+                            input_dim=n_features, dropout=dropout_rate(recipe))
 
 
 class CatBoostDeadline:
@@ -281,7 +346,7 @@ class CatBoostDeadline:
 
 class CatBoost:
     @staticmethod
-    def validate(recipe):
+    def validate(recipe, n_features=len(FEATURES)):
         if recipe["device"] != "cpu" or recipe["epochs"] > 4096:
             raise ValueError("Pilot CatBoost needs CPU and at most 4096 boosting rounds")
         if recipe["seed"] > 2**31 - 1:
@@ -289,7 +354,7 @@ class CatBoost:
         integer_parameter(recipe, "depth", 1, 10)
         learning_rate(recipe)
 
-    def __init__(self, recipe, state=None):
+    def __init__(self, recipe, state=None, n_features=len(FEATURES)):
         try:
             from catboost import CatBoostError, CatBoostRegressor
         except ModuleNotFoundError as error:
@@ -297,6 +362,7 @@ class CatBoost:
                 raise
             raise ValueError("CatBoost recipes require the trees extra") from error
         self.recipe = recipe
+        self.n_features = n_features
         self.error = CatBoostError
         self.model = CatBoostRegressor(
             iterations=recipe["epochs"], depth=recipe["parameters"]["depth"],
@@ -316,7 +382,7 @@ class CatBoost:
     def matrix(self, windows, deadline):
         if monotonic() >= deadline:
             return None
-        values = np.empty((len(windows.targets), windows.history * len(FEATURES)), dtype=np.float32)
+        values = np.empty((len(windows.targets), windows.history * self.n_features), dtype=np.float32)
         for sl in batches(len(values), self.recipe["batch_size"]):
             if monotonic() >= deadline:
                 return None
@@ -327,7 +393,7 @@ class CatBoost:
     def fit(self, train, validation, validation_mse, deadline):
         deadline_callback = CatBoostDeadline(deadline)
         stopped = Fit(None, "budget-stopped", {})
-        elements = (len(train.targets) + len(validation.targets)) * train.history * len(FEATURES)
+        elements = (len(train.targets) + len(validation.targets)) * train.history * self.n_features
         if elements > 32_000_000:
             raise ValueError("CatBoost train and validation matrices exceed 32M values. Lower selection_cap or train_cap.")
         x = self.matrix(train, deadline)

@@ -1,5 +1,6 @@
 # Adapted from TLOB f1c0af4d81067978914361766db0457a7d8b6a46. See LICENSE-TLOB.
 from torch import nn
+from torch.nn import functional as F
 import torch
 from .bin import BiN
 
@@ -14,12 +15,14 @@ class MLPLOB(nn.Module):
                  final_expansion: int = 2,
                  output_dim: int = 3,
                  feature_std_floor: float | None = None,
+                 dropout: float = 0.0,
                  ) -> None:
         super().__init__()
 
         self.hidden_dim = hidden_dim
         self.num_layers = num_layers
         self.dataset_type = dataset_type
+        self.dropout = dropout
         self.layers = nn.ModuleList()
         self.order_type_embedder = nn.Embedding(3, 1)
         self.first_layer = nn.Linear(num_features, hidden_dim)
@@ -57,6 +60,8 @@ class MLPLOB(nn.Module):
             x = layer(x)
             x = x.permute(0, 2, 1)
         x = x.reshape(x.shape[0], -1)
+        if self.dropout > 0:
+            x = F.dropout(x, p=self.dropout, training=self.training)
         for layer in self.final_layers:
             x = layer(x)
         return x

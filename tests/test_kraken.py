@@ -710,6 +710,84 @@ class KrakenPipelineTest(unittest.TestCase):
             np.testing.assert_array_equal(fit_default.state[key], fit_zero.state[key])
         self.assertTrue(any(not np.array_equal(fit_default.state[k], fit_decay.state[k]) for k in fit_default.state))
 
+    def test_temporal_features_are_causal_normalized_and_reloaded(self):
+        from inference_baselines.kraken.data import Dataset, Windows
+
+        for hour, base in ((0, 10000), (2, 20000)):
+            start = self.t0 + hour * self.hour + (self.hour - 900_000_000 if hour == 0 else 10_000_000)
+            rows = self.snapshot(start, base)
+            for i in range(1, 35):
+                stamp = start + i * 10_000_000
+                rows.extend([self.update(stamp, base, i % 2),
+                             self.update(stamp, base - 1, i + 1)])
+            self.put(hour, rows)
+        data = self.prepare("data")
+        preset = Path(__file__).resolve().parents[1] / "src/inference_baselines/configs/kraken-family-pilot.json"
+        config = json.loads(preset.read_text())
+        families = {"ridge", "mlp", "mlplob", "tcn", "gru", "tlob"}
+        if importlib.util.find_spec("catboost"):
+            families.add("catboost")
+        config["temporal_features"] = True
+        config["recipes"] = [r for r in config["recipes"] if r["family"] in families]
+        config_path = self.root / "recipes-temporal.json"
+        config_path.write_text(json.dumps(config))
+        run = self.root / "temporal-run"
+        self.invoke("train", "--data", data, "--config", config_path, "--output", run)
+        report = json.loads((run / "run.json").read_text())
+        normalizer = json.loads((run / "normalizer.json").read_text())
+        self.assertEqual(len(normalizer["features"]), 42)
+        self.assertEqual(normalizer["features"][-2:], ["delta_mid_bps", "log1p_dt_ms"])
+        self.assertEqual(len(normalizer["mean"]), 42)
+        self.assertEqual(len(normalizer["scale"]), 42)
+        for family in families:
+            self.assertEqual(report["models"][family]["status"], "completed")
+            self.assertEqual(report["models"][family]["input_shape"][1], 42)
+        corpus = Dataset(data)
+        val_targets = np.load(run / "validation-targets.npy")
+        win = Windows(corpus.shards["validation"], val_targets, normalizer, 16, temporal_features=True)
+        raw = win.raw(slice(0, 2))
+        self.assertEqual(raw.shape, (2, 16, 42))
+        np.testing.assert_array_equal(raw[:, 0, 40:], 0.0)
+        rows = val_targets["row"][0] + np.arange(-15, 1)
+        expected_dmid = (10000.0 * np.log(corpus.shards["validation"]["mid"][rows[1:]]
+                                          / corpus.shards["validation"]["mid"][rows[:-1]])).astype(np.float32)
+        expected_dt = np.log1p((corpus.shards["validation"]["time"][rows[1:]]
+                                - corpus.shards["validation"]["time"][rows[:-1]]) / 1e6).astype(np.float32)
+        np.testing.assert_allclose(raw[0, 1:, 40], expected_dmid, rtol=1e-6, atol=1e-6)
+        np.testing.assert_allclose(raw[0, 1:, 41], expected_dt, rtol=1e-6, atol=1e-6)
+        verified = json.loads(self.invoke("verify", "--run", run).stdout)
+        self.assertEqual(set(verified), families)
+
+    def test_neural_training_options_validation_and_fit(self):
+        from types import SimpleNamespace
+
+        from inference_baselines.kraken.models import MODELS
+
+        base = {"history": 16, "batch_size": 4, "seed": 42, "device": "cpu", "epochs": 3,
+                "parameters": {"width": 8, "layers": 1, "kernel_size": 3, "heads": 2, "learning_rate": 0.001}}
+        for bad_key, bad_val in (("lr_schedule", "linear"), ("grad_clip", 0.0), ("loss", "l1"),
+                                 ("huber_delta", -1.0), ("dropout", 0.95)):
+            recipe = {**base, "family": "gru", "parameters": {**base["parameters"], bad_key: bad_val}}
+            with self.subTest(bad_key=bad_key), self.assertRaises(ValueError):
+                MODELS["gru"].validate(recipe)
+
+        sample = np.ones((4, 16, 42), dtype=np.float32)
+        target = np.array([0.0, 0.5, -0.5, 2.0], dtype=np.float64)
+        train = SimpleNamespace(targets=target, batch=lambda sl: (sample[sl], target[sl]))
+        opts = {"weight_decay": 1e-3, "lr_schedule": "cosine", "grad_clip": 1.0,
+                "loss": "huber", "huber_delta": 0.5, "dropout": 0.1}
+        for family in ("mlp", "gru", "tcn", "mlplob", "tlob"):
+            with self.subTest(family=family):
+                recipe = {**base, "family": family, "parameters": {**base["parameters"], **opts}}
+                MODELS[family].validate(recipe, n_features=42)
+                model = MODELS[family](recipe, n_features=42)
+                fit = model.fit(train, None, lambda *_: 0.1, deadline=float("inf"))
+                self.assertEqual(fit.status, "completed")
+                reloaded = MODELS[family](recipe, fit.state, n_features=42)
+                pred = reloaded.predict(sample)
+                self.assertEqual(pred.shape, (4,))
+                self.assertTrue(np.isfinite(pred).all())
+
     def test_bad_source_hash_does_not_publish_dataset(self):
         self.fixture()
         with (self.root / "kraken_spot/2026-01-08/00/BTC_USD_orderbook.parquet").open("ab") as out:

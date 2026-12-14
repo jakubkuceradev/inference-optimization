@@ -12,8 +12,8 @@ import numpy as np
 from ..common import configure, digest, external, read_json, write_json
 from ..locking import activity, lock
 from ..study.store import provenance
-from .data import (Dataset, FEATURES, ROLES, Windows, normalization, positive_int, publish,
-                   standardize, targets)
+from .data import (Dataset, FEATURES, ROLES, Windows, feature_names, normalization, positive_int,
+                   publish, standardize, targets)
 from .models import MODELS, batches
 
 PREDICTION = np.dtype([("id", "<i8"), ("endpoint", "<i8"), ("target_bps", "<f8"),
@@ -21,8 +21,16 @@ PREDICTION = np.dtype([("id", "<i8"), ("endpoint", "<i8"), ("target_bps", "<f8")
 TOLERANCE = {"rtol": 1e-5, "atol": 1e-6}
 
 
+def temporal_features_flag(config):
+    flag = config.get("temporal_features", False)
+    if type(flag) is not bool:
+        raise ValueError("temporal_features must be a boolean")
+    return flag
+
+
 def recipes_from(config):
     recipes = config["recipes"]
+    n_features = len(feature_names(temporal_features_flag(config)))
     names = set()
     for recipe in recipes:
         name = recipe["name"]
@@ -35,7 +43,7 @@ def recipes_from(config):
             raise ValueError(f"Invalid random seed for {name}")
         for key in ("history", "epochs", "batch_size"):
             positive_int(recipe[key], key)
-        if recipe["history"] * recipe["batch_size"] * len(FEATURES) > 16_000_000:
+        if recipe["history"] * recipe["batch_size"] * n_features > 16_000_000:
             raise ValueError(f"Feature batch is too large for {name}")
         if "patience" in recipe:
             positive_int(recipe["patience"], "patience")
@@ -44,7 +52,7 @@ def recipes_from(config):
         seconds = recipe["seconds"]
         if type(seconds) not in (int, float) or not math.isfinite(seconds) or seconds <= 0:
             raise ValueError(f"Invalid fit budget for {name}")
-        MODELS[recipe["family"]].validate(recipe)
+        MODELS[recipe["family"]].validate(recipe, n_features=n_features)
     if not recipes:
         raise ValueError("At least one model recipe is required")
     return recipes
@@ -85,11 +93,11 @@ def metrics(mse, mae, zero):
             "mse_skill_vs_zero": 1 - mse / zero if zero > 0 else None}
 
 
-def evaluation_windows(corpus, role, records, normalizer, history):
-    return Windows(corpus.shards[role], records[role], normalizer, history)
+def evaluation_windows(corpus, role, records, normalizer, history, temporal_features=False):
+    return Windows(corpus.shards[role], records[role], normalizer, history, temporal_features=temporal_features)
 
 
-def model_run(root, recipe, corpus, records, selection, normalizer, zero):
+def model_run(root, recipe, corpus, records, selection, normalizer, zero, temporal_features=False):
     path = root / recipe["name"]
     path.mkdir()
     started = monotonic()
@@ -97,11 +105,13 @@ def model_run(root, recipe, corpus, records, selection, normalizer, zero):
     if monotonic() >= deadline:
         return {"status": "budget-stopped", "fit_seconds": monotonic() - started}
     family = MODELS[recipe["family"]]
+    n_features = len(feature_names(temporal_features))
     report = {}
     try:
-        model = family(recipe)
-        train_windows = evaluation_windows(corpus, "train", records, normalizer, recipe["history"])
-        selected = Windows(corpus.shards["validation"], selection, normalizer, recipe["history"])
+        model = family(recipe, n_features=n_features)
+        train_windows = evaluation_windows(corpus, "train", records, normalizer, recipe["history"], temporal_features)
+        selected = Windows(corpus.shards["validation"], selection, normalizer, recipe["history"],
+                           temporal_features=temporal_features)
 
         def validation_mse(predict, deadline):
             return score(predict, selected, recipe["batch_size"], deadline=deadline)[0]
@@ -109,14 +119,15 @@ def model_run(root, recipe, corpus, records, selection, normalizer, zero):
         result = model.fit(train_windows, selected, validation_mse, deadline)
         report.update(status=result.status, fit=result.details, fit_seconds=monotonic() - started)
         if result.state is not None:
-            validation = evaluation_windows(corpus, "validation", records, normalizer, recipe["history"])
-            clean = family(recipe, result.state)
+            validation = evaluation_windows(corpus, "validation", records, normalizer, recipe["history"],
+                                            temporal_features)
+            clean = family(recipe, result.state, n_features=n_features)
             mse, mae = score(clean.predict, validation, recipe["batch_size"], path / "predictions.npy")
             np.savez(path / "model.npz", **result.state)
             batch = validation.raw(slice(0, min(8, len(validation.targets))))
             x = standardize(batch, validation.mean, validation.scale)
             np.savez(path / "fixture.npz", inputs=batch, outputs=clean.predict(x))
-            report.update(validation=metrics(mse, mae, zero), input_shape=[recipe["history"], len(FEATURES)],
+            report.update(validation=metrics(mse, mae, zero), input_shape=[recipe["history"], n_features],
                           input_dtype="float32", output_units="bps", tolerance=TOLERANCE)
     except (ValueError, KeyError, TypeError, RuntimeError, ArithmeticError, np.linalg.LinAlgError) as error:
         for file in path.iterdir():
@@ -197,15 +208,18 @@ def train(data, config, output):
             selection = selection[ordinals]
             selection_path = "selection-targets.npy"
             np.save(stage / selection_path, selection)
-        normalizer = normalization(corpus.shards["train"], records["train"], history)
+        temporal_features = temporal_features_flag(config)
+        normalizer = normalization(corpus.shards["train"], records["train"], history,
+                                   temporal_features=temporal_features)
         write_json(stage / "normalizer.json", normalizer)
         zero_path = stage / "zero"
         zero_path.mkdir()
-        validation = evaluation_windows(corpus, "validation", records, normalizer, 1)
+        validation = evaluation_windows(corpus, "validation", records, normalizer, 1, temporal_features)
         zero_mse, zero_mae = score(None, validation, 512, zero_path / "predictions.npy")
         models = {"zero": {"status": "completed", "validation": metrics(zero_mse, zero_mae, zero_mse)}}
         for recipe in recipes:
-            models[recipe["name"]] = model_run(stage, recipe, corpus, records, selection, normalizer, zero_mse)
+            models[recipe["name"]] = model_run(stage, recipe, corpus, records, selection, normalizer, zero_mse,
+                                               temporal_features=temporal_features)
         report = {"version": 1, "bindings": bindings, "scope": corpus.manifest["scope"],
                   "target": "future mid-price log return in basis points", "selection": "minimum validation MSE",
                   "checkpoint_selection": {
@@ -229,13 +243,14 @@ def verify(run):
             raise ValueError(f"Missing fitted checkpoint: {name} ({report['models'][name]['status']})")
     configure()
     normalizer = read_json(path / "normalizer.json")
+    n_features = len(feature_names(temporal_features_flag(report["bindings"]["config"])))
     results = {}
     for recipe in recipes:
         name = recipe["name"]
         model_path = path / name / "model.npz"
         fixture_path = path / name / "fixture.npz"
         with np.load(model_path, allow_pickle=False) as checkpoint, np.load(fixture_path, allow_pickle=False) as fixture:
-            model = MODELS[recipe["family"]]({**recipe, "device": "cpu"}, dict(checkpoint))
+            model = MODELS[recipe["family"]]({**recipe, "device": "cpu"}, dict(checkpoint), n_features=n_features)
             x = standardize(fixture["inputs"], np.asarray(normalizer["mean"]), np.asarray(normalizer["scale"]))
             actual = model.predict(x)
             expected = fixture["outputs"]

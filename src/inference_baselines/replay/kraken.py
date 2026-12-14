@@ -73,9 +73,9 @@ def export_catboost_binary(cb_model, destination):
 def export_workload(root, dataset_path, model_run, name, first, stop, backend=None, forecast_atol=None):
     import numpy as np
 
-    from ..kraken.data import Dataset, FEATURES, TARGET, Windows
+    from ..kraken.data import Dataset, TARGET, Windows, feature_names
     from ..kraken.models import MODELS, batches
-    from ..kraken.training import read_run
+    from ..kraken.training import read_run, temporal_features_flag
     from ..study.runtime import export
 
     corpus = Dataset(dataset_path)
@@ -89,8 +89,10 @@ def export_workload(root, dataset_path, model_run, name, first, stop, backend=No
     if recipe is None or recipe["family"] not in FAMILY_BACKENDS or "validation" not in run["models"][name]:
         raise ValueError("select a fitted Kraken recipe (ridge, catboost, mlp, mlplob, tcn, gru, or tlob)")
     backends = select_backends(recipe["family"], backend)
+    temporal_features = temporal_features_flag(run["bindings"]["config"])
+    n_features = len(feature_names(temporal_features))
     count, history = stop - first, recipe["history"]
-    if count * history * len(FEATURES) > MAX_INPUT_VALUES:
+    if count * history * n_features > MAX_INPUT_VALUES:
         raise ValueError("Kraken input buffer is too large; shorten the timing window or lead-in")
 
     records = np.load(model_run / "validation-targets.npy", mmap_mode="r", allow_pickle=False)
@@ -111,7 +113,7 @@ def export_workload(root, dataset_path, model_run, name, first, stop, backend=No
         raise ValueError("Kraken input windows cross a segment or disagree with the source IDs")
 
     normalizer_path = model_run / "normalizer.json"
-    windows = Windows(shard, targets, read_json(normalizer_path), history)
+    windows = Windows(shard, targets, read_json(normalizer_path), history, temporal_features=temporal_features)
     inputs, _ = windows.batch(slice(None))
     if not np.isfinite(inputs).all():
         raise ValueError("nonfinite normalized Kraken inputs")
@@ -119,7 +121,7 @@ def export_workload(root, dataset_path, model_run, name, first, stop, backend=No
     checkpoint = model_run / name / "model.npz"
     family = recipe["family"]
     with np.load(checkpoint, allow_pickle=False) as state:
-        model = MODELS[family]({**recipe, "device": "cpu"}, dict(state))
+        model = MODELS[family]({**recipe, "device": "cpu"}, dict(state), n_features=n_features)
         if "native-mlp" in backends:
             weights = ("1.weight", "1.bias", "3.weight", "3.bias")
             with (root / "weights.bin").open("wb") as stream:
@@ -154,15 +156,15 @@ def export_workload(root, dataset_path, model_run, name, first, stop, backend=No
         if "onnxruntime" in backends:
             import torch
 
-            linear = torch.nn.Sequential(torch.nn.Flatten(), torch.nn.Linear(history * len(FEATURES), 1))
+            linear = torch.nn.Sequential(torch.nn.Flatten(), torch.nn.Linear(history * n_features, 1))
             with torch.no_grad():
                 linear[1].weight.copy_(torch.as_tensor(model.state["coefficients"][:-1], dtype=torch.float32).unsqueeze(0))
                 linear[1].bias.copy_(torch.as_tensor([model.state["coefficients"][-1]], dtype=torch.float32))
-            export(linear.eval(), (1, history, len(FEATURES)), root, output_name="forecast")
+            export(linear.eval(), (1, history, n_features), root, output_name="forecast")
     else:
         parameter_count = int(sum(p.numel() for p in model.model.parameters()))
         if "onnxruntime" in backends:
-            export(model.model.eval(), (1, history, len(FEATURES)), root, output_name="forecast")
+            export(model.model.eval(), (1, history, n_features), root, output_name="forecast")
     inputs.astype("<f4", copy=False).tofile(root / "inputs.bin")
     np.save(root / "reference.npy", expected)
     mapping = np.empty(count, dtype=[("trace_id", "<u8"), ("kraken_id", "<i8")])
@@ -180,7 +182,7 @@ def export_workload(root, dataset_path, model_run, name, first, stop, backend=No
         "parameter_count": parameter_count,
         "role": "validation", "source_scope": corpus.manifest["scope"],
         "segment_id": int(shard["segment"][begin]), "kraken_ids_ns": [int(targets["id"][0]), int(targets["id"][-1])],
-        "input_shape": [1, history, len(FEATURES)], "input_dtype": "little-endian float32",
+        "input_shape": [1, history, n_features], "input_dtype": "little-endian float32",
         "forecast_units": "bps", "forecast_tolerance": tolerance,
     }
 
