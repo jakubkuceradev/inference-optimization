@@ -624,6 +624,49 @@ class KrakenPipelineTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "padded activation budget"):
             MODELS["tcn"].validate(tcn)
 
+    def test_weight_decay_validation_and_adamw_training(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+
+        import torch
+
+        from inference_baselines.kraken.models import MLP, MODELS
+
+        for bad in (-0.01, float("nan"), float("inf")):
+            for family in ("mlp", "gru"):
+                recipe = {"history": 16, "batch_size": 4, "family": family,
+                          "parameters": {"width": 8, "layers": 1, "learning_rate": 0.001, "weight_decay": bad}}
+                with self.subTest(family=family, bad=bad), self.assertRaisesRegex(ValueError, "Weight decay"):
+                    MODELS[family].validate(recipe)
+
+        sample = np.ones((4, 1, 40), dtype=np.float32)
+        target = np.ones(4, dtype=np.float64)
+        train = SimpleNamespace(targets=target, batch=lambda sl: (sample[sl], target[sl]))
+        base_recipe = {"history": 1, "seed": 42, "device": "cpu", "batch_size": 4, "epochs": 2,
+                       "parameters": {"width": 4, "learning_rate": 0.01}}
+
+        with patch("torch.optim.Adam", wraps=torch.optim.Adam) as adam_spy, \
+                patch("torch.optim.AdamW", wraps=torch.optim.AdamW) as adamw_spy:
+            fit_default = MLP(base_recipe).fit(train, None, lambda *_: 1.0, deadline=float("inf"))
+            self.assertEqual(adam_spy.call_count, 1)
+            self.assertEqual(adamw_spy.call_count, 0)
+
+            zero_recipe = {**base_recipe, "parameters": {**base_recipe["parameters"], "weight_decay": 0.0}}
+            fit_zero = MLP(zero_recipe).fit(train, None, lambda *_: 1.0, deadline=float("inf"))
+            self.assertEqual(adam_spy.call_count, 2)
+            self.assertEqual(adamw_spy.call_count, 0)
+
+            decay_recipe = {**base_recipe, "parameters": {**base_recipe["parameters"], "weight_decay": 0.1}}
+            fit_decay = MLP(decay_recipe).fit(train, None, lambda *_: 1.0, deadline=float("inf"))
+            self.assertEqual(adam_spy.call_count, 2)
+            self.assertEqual(adamw_spy.call_count, 1)
+
+        self.assertEqual(fit_default.status, "completed")
+        self.assertEqual(fit_decay.status, "completed")
+        for key in fit_default.state:
+            np.testing.assert_array_equal(fit_default.state[key], fit_zero.state[key])
+        self.assertTrue(any(not np.array_equal(fit_default.state[k], fit_decay.state[k]) for k in fit_default.state))
+
     def test_bad_source_hash_does_not_publish_dataset(self):
         self.fixture()
         with (self.root / "kraken_spot/2026-01-08/00/BTC_USD_orderbook.parquet").open("ab") as out:

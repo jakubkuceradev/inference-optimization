@@ -89,6 +89,7 @@ class TorchRegressor:
     def __init__(self, recipe, state=None):
         self.recipe = recipe
         self.learning_rate = learning_rate(recipe)
+        self.weight_decay = weight_decay(recipe)
         torch.manual_seed(recipe["seed"])
         self.device = recipe["device"]
         if self.device == "cuda" and not torch.cuda.is_available():
@@ -101,7 +102,11 @@ class TorchRegressor:
         best = Fit(None, "budget-stopped", {"epochs": []})
         if monotonic() >= deadline:
             return best
-        optimizer = torch.optim.Adam(self.model.parameters(), lr=self.learning_rate)
+        if self.weight_decay > 0:
+            optimizer = torch.optim.AdamW(self.model.parameters(), lr=self.learning_rate,
+                                          weight_decay=self.weight_decay)
+        else:
+            optimizer = torch.optim.Adam(self.model.parameters(), lr=self.learning_rate)
         rng = np.random.default_rng(self.recipe["seed"])
         best_mse = float("inf")
         batch_size = self.recipe["batch_size"]
@@ -162,6 +167,13 @@ def learning_rate(recipe):
     return rate
 
 
+def weight_decay(recipe):
+    decay = float(recipe["parameters"].get("weight_decay", 0.0))
+    if not np.isfinite(decay) or decay < 0:
+        raise ValueError("Weight decay must be finite and nonnegative")
+    return decay
+
+
 def integer_parameter(recipe, name, minimum, maximum):
     value = recipe["parameters"][name]
     if type(value) is not int or not minimum <= value <= maximum:
@@ -177,6 +189,7 @@ class MLP(TorchRegressor):
         if parameters > 4_000_000 or recipe["batch_size"] * width > 16_000_000:
             raise ValueError("Pilot MLP allows at most 4M parameters and 16M hidden activations per batch")
         learning_rate(recipe)
+        weight_decay(recipe)
 
     @staticmethod
     def build(recipe):
@@ -189,6 +202,7 @@ class MLP(TorchRegressor):
 
 def sequence_shape(recipe, minimum_width=1):
     learning_rate(recipe)
+    weight_decay(recipe)
     width = integer_parameter(recipe, "width", minimum_width, 128)
     layers = integer_parameter(recipe, "layers", 1, 6)
     if recipe["history"] > 256:
