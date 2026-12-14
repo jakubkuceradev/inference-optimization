@@ -3,6 +3,8 @@ import gzip
 import json
 import os
 from pathlib import Path
+import select
+import signal
 import subprocess
 import sys
 import tempfile
@@ -58,34 +60,71 @@ class ReplayTest(unittest.TestCase):
                     self.assertIn("activity is locked", result.stderr)
 
     def test_inherited_activity_lock_outlives_the_coordinator(self):
-        path = self.root / "lease.lock"
         coordinator = """
 import subprocess
 import sys
 from inference_baselines.locking import lock
 
 with lock(sys.argv[1]) as lease:
-    subprocess.Popen(["sleep", "1.5"], pass_fds=(lease,))
+    subprocess.Popen([sys.executable, "-c", "import sys; sys.stdin.read()"],
+                     stdin=int(sys.argv[2]), stdout=subprocess.DEVNULL,
+                     pass_fds=(lease,))
     print("ready", flush=True)
     sys.stdin.readline()
 """
-        with subprocess.Popen([sys.executable, "-c", coordinator, str(path)],
-                              stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                              text=True) as process:
-            self.assertEqual(process.stdout.readline().strip(), "ready")
-            process.kill()
-            process.wait(timeout=5)
-            with self.assertRaisesRegex(RuntimeError, "activity is locked"):
-                with lock(path):
-                    pass
-        for _ in range(60):
-            try:
-                with lock(path):
-                    break
-            except RuntimeError:
-                time.sleep(0.05)
-        else:
-            self.fail("worker did not release its inherited lock")
+        for killed in (False, True):
+            with self.subTest(killed=killed):
+                path = self.root / f"lease-{killed}.lock"
+                reader, writer = os.pipe()
+                process = None
+                try:
+                    process = subprocess.Popen(
+                        [sys.executable, "-c", coordinator, str(path), str(reader)],
+                        stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
+                        pass_fds=(reader,),
+                    )
+                    readable, _, _ = select.select([process.stdout], [], [], 5)
+                    self.assertTrue(readable, "coordinator did not start its worker")
+                    self.assertEqual(process.stdout.readline().strip(), "ready")
+                    if killed:
+                        process.kill()
+                    else:
+                        process.stdin.close()
+                    expected = -signal.SIGKILL if killed else 0
+                    self.assertEqual(process.wait(timeout=5), expected)
+                    with self.assertRaisesRegex(RuntimeError, "activity is locked"):
+                        with lock(path):
+                            pass
+                finally:
+                    os.close(reader)
+                    os.close(writer)
+                    if process is not None:
+                        try:
+                            if process.poll() is None:
+                                process.kill()
+                                process.wait(timeout=5)
+                        finally:
+                            process.stdin.close()
+                            process.stdout.close()
+                    deadline = time.monotonic() + 5
+                    while True:
+                        try:
+                            with lock(path):
+                                break
+                        except RuntimeError:
+                            if time.monotonic() >= deadline:
+                                self.fail("worker did not release its inherited lock")
+                            time.sleep(0.05)
+
+    def test_prepare_rejects_output_inside_another_checkout(self):
+        checkout = self.root / "other-checkout"
+        subprocess.run(["git", "init", "--quiet", str(checkout)], check=True,
+                       capture_output=True, timeout=10)
+        output = checkout / "trace"
+        source = self.source(["34200", "34201"], [100, 101])
+        result = self.cli("prepare", *source, "--output", output, succeeds=False)
+        self.assertIn("outside every checkout", result.stderr)
+        self.assertFalse(output.exists())
 
     def test_prepare_preserves_ns_and_coalesces_final_state(self):
         source = self.source(["34200.0", "34200.000000001", "34200.000000001",

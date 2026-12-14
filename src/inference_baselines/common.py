@@ -45,10 +45,8 @@ def write_json(path, value):
 
 def external(path):
     path = Path(path).expanduser().resolve()
-    checkout = Path(__file__).resolve().parents[2]
-    checkouts = [p for p in (checkout, *checkout.parents)
-                 if (p / ".git").is_file() or (p / ".git/HEAD").is_file()]
-    if any(path == root or root in path.parents for root in checkouts):
+    if any((parent / ".git").is_file() or (parent / ".git" / "HEAD").is_file()
+           for parent in (path, *path.parents)):
         raise ValueError("Experiment artifacts must be outside every checkout")
     return path
 

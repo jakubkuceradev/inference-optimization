@@ -15,8 +15,11 @@ inference-replay report --run /runs/intc-run --output /runs/intc-report
 ```
 
 All output directories must be new and outside the checkout. The importer
-also accepts `--messages` and `--book` for extracted CSV files. It consumes
-paired rows in order and emits a trigger when the final top 10 changes across
+also accepts `--messages` and `--book` for extracted CSV files. Use both files
+from the same LOBSTER archive and preserve their original row order. Book rows
+have no event IDs, so a reordered file with the same row count can pass format
+checks and produce incorrect triggers. The importer consumes paired rows in
+order and emits a trigger when the final top 10 changes across
 an equal-timestamp batch. If the file supplies no state before the session,
 the first session batch establishes the initial book. The manifest records
 the source decimal precision, nanosecond rounding and the initial state.
