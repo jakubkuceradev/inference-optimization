@@ -18,6 +18,7 @@ trees = ["xgboost-cpu==3.4.1", "lightgbm==4.7.0", "catboost==1.2.10", "threadpoo
 [project.scripts]
 inference-baselines = "inference_baselines.cli:main"
 inference-study = "inference_baselines.study.cli:main"
+inference-replay = "inference_baselines.replay.__main__:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]

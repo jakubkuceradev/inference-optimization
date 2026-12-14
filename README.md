@@ -136,11 +136,11 @@ production latency guarantee.
   result to the data, source and dependency hashes.
 - `src/inference_baselines/configs/`: the fixed training recipes, model
   manifests and feature definitions.
-- `tests/`: 41 unit and integration tests.
+- `tests/`: unit and integration tests.
 
-Two command-line tools are installed: `inference-baselines` runs the FI-2010
-baselines and `inference-study` runs the size study. Datasets, checkpoints and
-raw measurements live outside the checkout.
+`inference-baselines` runs the FI-2010 baselines, `inference-study` runs the
+size study, and `inference-replay` runs the [CPU FIFO replay pilot](docs/event-driven-replay.md).
+Datasets, checkpoints and raw measurements live outside the checkout.
 
 ## Run the tests
 

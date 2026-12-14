@@ -1,15 +1,13 @@
 """Atomic publication, process locks and immutable execution bindings."""
-from contextlib import contextmanager
-import fcntl
 import importlib.metadata
 import os
 from pathlib import Path
 import platform
-import socket
 import subprocess
 import sys
 
 from ..common import digest, environment, external, read_json, write_json
+from ..locking import activity, lock
 from .plan import fields, identity, integer, positive, validate, describe
 from .data import Development
 
@@ -30,26 +28,6 @@ def provenance():
                 source_hashes={str(p.relative_to(package)):digest(p) for p in sorted(package.rglob("*")) if p.suffix in (".py",".cpp",".h")},
                 dependency_versions=versions, python=sys.version, lockfile_sha256=digest(root/"uv.lock") if checkout_layout and (root/"uv.lock").is_file() else None,
                 source_context="checkout" if git("rev-parse","HEAD") is not None else "installed package; git/lockfile unavailable, actual package sources and dependencies hashed")
-
-
-@contextmanager
-def lock(path, exclusive=True):
-    path = Path(path); path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("a+") as stream:
-        try:
-            fcntl.flock(stream, (fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH) | fcntl.LOCK_NB)
-        except BlockingIOError:
-            raise RuntimeError(f"Runner activity is locked: {path}") from None
-        if exclusive:
-            stream.seek(0); stream.truncate()
-            stream.write(f"{socket.gethostname()} pid={os.getpid()}\n"); stream.flush()
-        try: yield
-        finally: fcntl.flock(stream, fcntl.LOCK_UN)
-
-
-def activity(measurement=False):
-    # Host-local namespace is common even when campaigns use different stores.
-    return lock(Path("/tmp")/f"inference-study-{os.getuid()}"/"activity.lock", measurement)
 
 
 def atomic_torch(path, value):

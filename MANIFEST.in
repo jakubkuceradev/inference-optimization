@@ -1,2 +1,3 @@
 include uv.lock
 include docs/mlplob-study.md
+include docs/event-driven-replay.md

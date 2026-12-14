@@ -1,0 +1,49 @@
+import argparse
+from pathlib import Path
+import subprocess
+
+from ..common import external
+from .report import report
+from .run import run
+from .trace import prepare
+
+
+def main():
+    parser = argparse.ArgumentParser(prog="inference-replay")
+    commands = parser.add_subparsers(dest="command", required=True)
+
+    importer = commands.add_parser("prepare", help="prepare a LOBSTER Book10 trigger trace")
+    importer.add_argument("--archive", type=Path)
+    importer.add_argument("--messages", type=Path)
+    importer.add_argument("--book", type=Path)
+    importer.add_argument("--output", required=True)
+
+    benchmark = commands.add_parser("run", help="measure one CPU FIFO replay experiment")
+    benchmark.add_argument("--trace", required=True)
+    benchmark.add_argument("--output", required=True)
+    benchmark.add_argument("--cpu", required=True, type=int)
+    benchmark.add_argument("--repeats", type=int, default=3)
+    benchmark.add_argument("--warmup", type=int, default=200)
+    benchmark.add_argument("--window-ms", type=int, default=1000)
+    benchmark.add_argument("--lead-in-ms", type=int, default=1000)
+
+    reporter = commands.add_parser("report", help="regenerate results from saved captures")
+    reporter.add_argument("--run", required=True)
+    reporter.add_argument("--output", required=True)
+
+    args = parser.parse_args()
+    try:
+        output = external(args.output)
+        if args.command == "prepare":
+            prepare(output, args.archive, args.messages, args.book)
+        elif args.command == "run":
+            run(external(args.trace), output, args.cpu, args.repeats, args.warmup,
+                args.window_ms, args.lead_in_ms)
+        else:
+            report(external(args.run), output)
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
+        parser.exit(1, f"inference-replay: {error}\n")
+
+
+if __name__ == "__main__":
+    main()
