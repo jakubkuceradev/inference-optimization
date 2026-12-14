@@ -152,6 +152,8 @@ uv sync --locked --extra cpu
 uv run --extra cpu python -m unittest discover -s tests
 ```
 
+For the BTC/USD development pipeline, see [Kraken training](docs/kraken-training.md).
+
 The suite runs 41 tests in about 20 seconds. Four tests skip unless the pinned
 upstream model source, ONNX Runtime headers or a CUDA device are present.
 

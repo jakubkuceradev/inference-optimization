@@ -1,0 +1,300 @@
+import importlib.util
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+
+import numpy as np
+
+from inference_baselines.common import digest
+
+
+@unittest.skipUnless(importlib.util.find_spec("pyarrow"), "Kraken extra is required")
+class KrakenPipelineTest(unittest.TestCase):
+    def setUp(self):
+        from datetime import UTC, datetime
+
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        self.t0 = int(datetime(2026, 1, 8, tzinfo=UTC).timestamp()) * 10**9
+        self.hour = 3600 * 10**9
+        self.ledger = self.root / "downloads.jsonl"
+        self.plan = {
+            "ledgers": [str(self.ledger)],
+            "max_gap_ns": 10**9,
+            "train": {"warmup": "2026-01-08T00:59:59Z", "start": "2026-01-08T00:59:59Z",
+                      "end": "2026-01-08T01:00:02Z"},
+            "validation": {"warmup": "2026-01-08T02:00:00Z", "start": "2026-01-08T02:00:00Z",
+                           "end": "2026-01-08T02:00:02Z"},
+        }
+
+    @staticmethod
+    def snapshot(at, base):
+        return [(at, "BTC/USD", "snapshot", side, str(base + sign * i), "1")
+                for side, sign in (("bid", -1), ("ask", 1)) for i in range(1, 1001)]
+
+    @staticmethod
+    def update(at, price, qty, side="bid"):
+        return (at, "BTC/USD", "update", side, str(price), str(qty))
+
+    def put(self, hour, rows, wrapped=False):
+        from compression import zstd
+        import pyarrow as pa
+        import pyarrow.parquet as pq
+
+        name = f"kraken_spot/2026-01-08/{hour:02}/BTC_USD_orderbook.parquet"
+        path = self.root / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        columns = ["received_time", "symbol", "event_type", "side", "price", "quantity"]
+        pq.write_table(pa.table(dict(zip(columns, zip(*rows), strict=True))), path, row_group_size=317)
+        if wrapped:
+            path.write_bytes(zstd.compress(path.read_bytes()))
+        with self.ledger.open("a") as out:
+            out.write(json.dumps(dict(file=name, date="2026-01-08", hour=hour,
+                                      symbol="BTC_USD", data_type="orderbook",
+                                      status="ok", sha256=digest(path))) + "\n")
+
+    def fixture(self, validation_base=20000):
+        edge = self.t0 + self.hour
+        self.put(0, self.snapshot(edge - 200_000_000, 10000) + [
+            self.update(edge - 150_000_000, 9999, 2),
+            self.update(edge - 100_000_000, 9990, 3),
+            self.update(edge - 50_000_000, 9970, 2),
+            self.update(edge, 9999, 7),
+            self.update(edge, 9999, 4),
+        ])
+        self.put(1, [
+            self.update(edge, 10001, 2, "ask"),
+            self.update(edge + 100_000_000, 10000, 2),
+            self.update(edge + 200_000_000, 10000, 0),
+            self.update(edge + 1_300_000_000, 9999, 9),
+            *self.snapshot(edge + 1_400_000_000, 10000),
+            self.update(edge + 1_500_000_000, 9999, 2),
+            self.update(edge + 1_600_000_000, 10000, 1),
+            self.update(edge + 1_700_000_000, 10000, 0),
+            self.update(edge + 2_000_000_000, 9999, 4),
+        ], wrapped=True)
+        v = edge + self.hour + 5_000_000
+        self.put(2, self.snapshot(v + 1, validation_base) + [
+            self.update(v + 10, validation_base - 1, 200),
+            self.update(v + 20, validation_base, 2),
+            self.update(v + 30, validation_base, 0),
+            self.update(v + 40, validation_base - 1, 320),
+        ])
+
+    def invoke(self, *args, ok=True):
+        env = dict(os.environ, OPENBLAS_NUM_THREADS="1", OMP_NUM_THREADS="1")
+        result = subprocess.run([sys.executable, "-m", "inference_baselines.kraken",
+                                 *map(str, args)], capture_output=True, text=True, env=env)
+        if ok:
+            self.assertEqual(result.returncode, 0, result.stderr)
+        else:
+            self.assertNotEqual(result.returncode, 0)
+        return result
+
+    def prepare(self, name):
+        config = self.root / "source.json"
+        config.write_text(json.dumps(self.plan))
+        output = self.root / name
+        self.invoke("prepare", "--source", config, "--output", output)
+        return output
+
+    def train(self, data, name):
+        output = self.root / name
+        common = dict(epochs=2, seed=42, device="cpu", batch_size=4, seconds=10)
+        config = self.root / "recipes.json"
+        config.write_text(json.dumps({"horizon": 1, "train_cap": 3, "recipes": [
+            dict(common, name="mlp", family="mlp", history=2, parameters={"width": 4, "learning_rate": 0.001}),
+            dict(common, name="ridge", family="ridge", history=1, parameters={"alpha": 1}),
+        ]}))
+        self.invoke("train", "--data", data, "--output", output, "--config", config)
+        return output
+
+    def test_pipeline_coalesces_filters_and_shares_causal_targets(self):
+        self.fixture()
+        data = self.prepare("data")
+        run = self.train(data, "run")
+        edge = self.t0 + self.hour
+        train = np.load(run / "train-targets.npy")
+        np.testing.assert_array_equal(train["id"], [edge - 100_000_000, edge,
+                                                   edge + 1_600_000_000])
+        np.testing.assert_array_equal(train["endpoint"], [edge, edge + 100_000_000,
+                                                         edge + 1_700_000_000])
+        v = edge + self.hour + 5_000_000
+        validation = np.load(run / "validation-targets.npy")
+        np.testing.assert_array_equal(validation["id"], [v + 20, v + 30])
+        self.assertAlmostEqual(validation["target_bps"][0], 10_000 * np.log(20000 / 20000.5))
+        for family in ("zero", "ridge", "mlp"):
+            values = np.load(run / family / "predictions.npy")
+            np.testing.assert_array_equal(values["id"], validation["id"])
+            np.testing.assert_array_equal(values["target_bps"], validation["target_bps"])
+        # Before the first update the quantity is 1. The tied group must keep
+        # its last same-object value (4) and contribute only one training row.
+        normalizer = json.loads((run / "normalizer.json").read_text())
+        self.assertAlmostEqual(normalizer["mean"][1], np.mean(np.log1p([2, 2, 4, 2, 1])), places=6)
+        self.invoke("verify", "--run", run)
+
+    def test_validation_changes_do_not_change_train_index_or_normalizer(self):
+        self.fixture()
+        first = self.train(self.prepare("first"), "run-one")
+        self.ledger.unlink()
+        self.fixture(validation_base=30000)
+        second = self.train(self.prepare("second"), "run-two")
+        for file in ("train-targets.npy", "normalizer.json"):
+            self.assertEqual((first / file).read_bytes(), (second / file).read_bytes())
+
+    def test_conflicting_hourly_values_require_a_new_snapshot(self):
+        edge = self.t0 + self.hour
+        self.put(0, self.snapshot(edge - 200_000_000, 10000) + [
+            self.update(edge - 150_000_000, 9999, 2),
+            self.update(edge, 9999, 3),
+        ])
+        self.put(1, [
+            self.update(edge, 9999, 3),
+            self.update(edge, 9999, 4),
+            self.update(edge + 100_000_000, 10000, 2),
+            *self.snapshot(edge + 200_000_000, 10000),
+            self.update(edge + 300_000_000, 9999, 2),
+        ])
+        v = edge + self.hour + 5_000_000
+        self.put(2, self.snapshot(v + 1, 20000) + [self.update(v + 10, 19999, 2)])
+        manifest = json.loads((self.prepare("data") / "dataset.json").read_text())
+        audit = manifest["audit"]["train"]
+        self.assertEqual(audit["breaks"], [{"reason": "ambiguous_group", "at_ns": edge}])
+        self.assertEqual(audit["counts"]["groups_waiting_for_snapshot"], 1)
+        self.assertEqual(manifest["shards"]["train"]["count"], 2)
+
+    def test_hourly_provenance_preserves_waiver_and_exact_interval_bound(self):
+        self.fixture()
+        self.plan["validation"]["start"] = "2026-01-08T02:00:00.005000025Z"
+        waiver = {"scope": "test week", "reason": "ETH timestamp overlap",
+                  "files": ["kraken_spot/2026-01-08/00/ETH_USD_orderbook.parquet"]}
+        (self.root / "manifest.json").write_text(json.dumps({"validation_exception": waiver}))
+        data = self.prepare("data")
+        manifest = json.loads((data / "dataset.json").read_text())
+        self.assertEqual(manifest["ledgers"][0]["validation_exception"], waiver)
+        self.assertEqual(manifest["intervals_ns"]["validation"][1], self.t0 + 2 * self.hour + 5_000_025)
+        self.assertEqual(manifest["shards"]["validation"]["count"], 2)
+
+    def test_oversized_mlp_is_rejected_before_loading_data(self):
+        config = self.root / "recipes.json"
+        config.write_text(json.dumps({"horizon": 1, "recipes": [{
+            "name": "mlp", "family": "mlp", "history": 10000, "device": "cpu",
+            "seed": 42, "batch_size": 1, "epochs": 1, "seconds": 1,
+            "parameters": {"width": 4096, "learning_rate": 0.001},
+        }]}))
+        result = self.invoke("train", "--data", self.root / "absent-data", "--config", config,
+                             "--output", self.root / "run", ok=False)
+        self.assertIn("parameters", result.stderr)
+
+    def test_verify_requires_a_checkpoint_for_each_recipe(self):
+        self.fixture()
+        data = self.prepare("data")
+        config = self.root / "recipes.json"
+        common = dict(epochs=1, seed=42, device="cpu", batch_size=4)
+        config.write_text(json.dumps({"horizon": 1, "recipes": [
+            dict(common, name="mlp", family="mlp", history=2, seconds=1e-12,
+                 parameters={"width": 4, "learning_rate": 0.001}),
+            dict(common, name="ridge", family="ridge", history=1, seconds=10, parameters={"alpha": 1}),
+        ]}))
+        run = self.root / "run"
+        train_args = ("train", "--data", data, "--config", config, "--output", run)
+        self.invoke(*train_args, ok=False)
+        report = json.loads((run / "run.json").read_text())
+        self.assertEqual(report["models"]["mlp"]["status"], "budget-stopped")
+        self.assertEqual(report["models"]["ridge"]["status"], "completed")
+        verify = self.invoke("verify", "--run", run, ok=False)
+        self.assertIn("Missing fitted checkpoint: mlp", verify.stderr)
+        retry = self.invoke(*train_args, ok=False)
+        self.assertIn("Use a new output directory to retry", retry.stderr)
+
+    def test_march_acquisition_requires_original_waiver_metadata(self):
+        ledger = {"file": "kraken_spot/2026-03-05/00/BTC_USD_orderbook.parquet",
+                  "date": "2026-03-05", "hour": 0, "data_type": "orderbook",
+                  "symbol": "BTC_USD", "status": "ok"}
+        self.ledger.write_text(json.dumps(ledger) + "\n")
+        self.plan["train"] = {"warmup": "2026-03-05T00:00:00Z", "start": "2026-03-05T00:00:01Z",
+                              "end": "2026-03-05T00:00:02Z"}
+        self.plan["validation"] = {"warmup": "2026-03-05T01:00:00Z", "start": "2026-03-05T01:00:01Z",
+                                   "end": "2026-03-05T01:00:02Z"}
+        config = self.root / "source.json"
+        config.write_text(json.dumps(self.plan))
+        result = self.invoke("prepare", "--source", config, "--output", self.root / "data", ok=False)
+        self.assertIn("requires its acquisition waiver", result.stderr)
+
+    def test_expired_ridge_fit_skips_dense_solve(self):
+        from unittest.mock import patch
+        from types import SimpleNamespace
+        from inference_baselines.kraken.models import Ridge
+
+        sample = np.zeros((1, 1, 40), dtype=np.float32)
+        train = SimpleNamespace(history=1, targets=[0], batch=lambda _: (sample, np.zeros(1)))
+        ridge = Ridge({"batch_size": 1, "parameters": {"alpha": 1}})
+        with patch("inference_baselines.kraken.models.monotonic", side_effect=[0, 0, 2]), \
+                patch("numpy.linalg.solve", side_effect=AssertionError("solve after fit deadline")):
+            result = ridge.fit(train, None, deadline=1)
+        self.assertEqual(result.status, "budget-stopped")
+        self.assertIsNone(result.state)
+
+    def test_mlp_keeps_previous_checkpoint_when_copy_expires_fit(self):
+        from unittest.mock import patch
+        from types import SimpleNamespace
+        from inference_baselines.kraken.models import MLP
+
+        recipe = {"history": 1, "seed": 42, "device": "cpu", "batch_size": 1, "epochs": 2,
+                  "parameters": {"width": 4, "learning_rate": 0.001}}
+        model = MLP(recipe)
+        sample = np.zeros((1, 1, 40), dtype=np.float32)
+        train = SimpleNamespace(targets=[0], batch=lambda _: (sample, np.zeros(1)))
+        clock = [0]
+        saved = []
+        original = model.model.state_dict
+
+        def checkpoint_state():
+            state = original()
+            saved.append({key: value.detach().numpy().copy() for key, value in state.items()})
+            if len(saved) == 2:
+                clock[0] = 2
+            return state
+
+        losses = iter([2.0, 1.0])
+        with patch("inference_baselines.kraken.models.monotonic", side_effect=lambda: clock[0]), \
+                patch.object(model.model, "state_dict", side_effect=checkpoint_state):
+            result = model.fit(train, lambda *_: next(losses), deadline=1)
+        self.assertEqual(result.status, "budget-stopped")
+        self.assertEqual(result.details["selected_epoch"], 1)
+        for key, values in result.state.items():
+            np.testing.assert_array_equal(values, saved[0][key])
+
+    def test_training_shuffle_covers_all_ids_with_bounded_allocations(self):
+        from inference_baselines.kraken.models import shuffled_batches
+
+        class BoundedRNG:
+            def __init__(self):
+                self.rng = np.random.default_rng(42)
+
+            def integers(self, high):
+                return self.rng.integers(high)
+
+            def permutation(self, size):
+                if size > 65536:
+                    raise AssertionError("Training permutation exceeds the block size")
+                return self.rng.permutation(size)
+
+        order = np.concatenate(list(shuffled_batches(151234, 512, BoundedRNG(), deadline=float("inf"))))
+        np.testing.assert_array_equal(np.sort(order), np.arange(151234))
+
+    def test_bad_source_hash_does_not_publish_dataset(self):
+        self.fixture()
+        with (self.root / "kraken_spot/2026-01-08/00/BTC_USD_orderbook.parquet").open("ab") as out:
+            out.write(b"corruption")
+        config = self.root / "source.json"
+        config.write_text(json.dumps(self.plan))
+        output = self.root / "data"
+        result = self.invoke("prepare", "--source", config, "--output", output, ok=False)
+        self.assertIn("SHA256", result.stderr)
+        self.assertFalse(output.exists())
