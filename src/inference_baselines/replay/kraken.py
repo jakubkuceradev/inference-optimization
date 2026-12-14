@@ -33,7 +33,7 @@ def select_backends(family, requested=None):
     return (requested,)
 
 
-def export_workload(root, dataset_path, model_run, name, first, stop, backend=None):
+def export_workload(root, dataset_path, model_run, name, first, stop, backend=None, forecast_atol=None):
     import numpy as np
 
     from ..kraken.data import Dataset, FEATURES, TARGET, Windows
@@ -98,6 +98,11 @@ def export_workload(root, dataset_path, model_run, name, first, stop, backend=No
     mapping = np.empty(count, dtype=[("trace_id", "<u8"), ("kraken_id", "<i8")])
     mapping["trace_id"], mapping["kraken_id"] = np.arange(first, stop), targets["id"]
     np.save(root / "mapping.npy", mapping)
+    tolerance = dict(run["models"][name]["tolerance"])
+    if forecast_atol is not None:
+        if not np.isfinite(forecast_atol) or forecast_atol <= 0:
+            raise ValueError("forecast-atol must be positive and finite")
+        tolerance["atol"] = float(forecast_atol)
     return {
         "dataset_sha256": dataset_hash, "source_run_sha256": digest(model_run / "run.json"),
         "checkpoint_sha256": digest(checkpoint), "normalizer_sha256": digest(normalizer_path),
@@ -106,7 +111,7 @@ def export_workload(root, dataset_path, model_run, name, first, stop, backend=No
         "role": "validation", "source_scope": corpus.manifest["scope"],
         "segment_id": int(shard["segment"][begin]), "kraken_ids_ns": [int(targets["id"][0]), int(targets["id"][-1])],
         "input_shape": [1, history, len(FEATURES)], "input_dtype": "little-endian float32",
-        "forecast_units": "bps", "forecast_tolerance": run["models"][name]["tolerance"],
+        "forecast_units": "bps", "forecast_tolerance": tolerance,
     }
 
 
@@ -171,7 +176,8 @@ def run_kraken(args, output):
         arrivals = schedule[first:stop]
         lead = window["scored"] - first
         workload = export_workload(root, args.data.expanduser().resolve(), args.model_run.expanduser().resolve(),
-                                   args.recipe, first, stop, backend=getattr(args, "backend", None))
+                                   args.recipe, first, stop, backend=getattr(args, "backend", None),
+                                   forecast_atol=getattr(args, "forecast_atol", None))
         backends = tuple(workload["backends"])
         np.asarray(arrivals, dtype="<u8").tofile(root / "schedule.bin")
         worker = build_worker(root, args.ort_include)

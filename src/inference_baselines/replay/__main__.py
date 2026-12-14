@@ -41,6 +41,7 @@ def main():
     kraken.add_argument("--window-ms", type=int, default=1000)
     kraken.add_argument("--lead-in-ms", type=int, default=1000)
     kraken.add_argument("--ort-include", type=Path)
+    kraken.add_argument("--forecast-atol", type=float)
 
     reporter = commands.add_parser("report", help="regenerate results from saved captures")
     reporter.add_argument("--run", required=True, type=Path)
