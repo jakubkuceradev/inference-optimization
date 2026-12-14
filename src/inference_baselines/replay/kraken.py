@@ -1,4 +1,4 @@
-"""Match a trained Kraken MLP across native CPU runtimes on one paced segment."""
+"""Match a trained Kraken checkpoint across native CPU runtimes on one paced segment."""
 
 import os
 from pathlib import Path
@@ -12,14 +12,26 @@ from .run import TOLERANCE, environment
 from .trace import load_trace, select_segments
 
 BACKENDS = ("native-mlp", "onnxruntime")
+FAMILY_BACKENDS = {"mlp": ("native-mlp", "onnxruntime"), "mlplob": ("onnxruntime",)}
 MAX_INPUT_VALUES = 16_000_000
 
 
-def export_workload(root, dataset_path, model_run, name, first, stop):
+def select_backends(family, requested=None):
+    supported = FAMILY_BACKENDS.get(family)
+    if supported is None:
+        raise ValueError("select a fitted Kraken MLP or MLPLOB recipe")
+    if requested is None:
+        return supported
+    if requested not in supported:
+        raise ValueError(f"backend {requested} does not support family {family}")
+    return (requested,)
+
+
+def export_workload(root, dataset_path, model_run, name, first, stop, backend=None):
     import numpy as np
 
     from ..kraken.data import Dataset, FEATURES, TARGET, Windows
-    from ..kraken.models import MLP, batches
+    from ..kraken.models import MODELS, batches
     from ..kraken.training import read_run
     from ..study.runtime import export
 
@@ -31,8 +43,9 @@ def export_workload(root, dataset_path, model_run, name, first, stop):
     if run["scope"] not in ("pilot", "development"):
         raise ValueError("the timing pilot requires a development dataset")
     recipe = next((r for r in run["bindings"]["config"]["recipes"] if r["name"] == name), None)
-    if recipe is None or recipe["family"] != "mlp" or "validation" not in run["models"][name]:
-        raise ValueError("select a fitted Kraken MLP recipe")
+    if recipe is None or recipe["family"] not in FAMILY_BACKENDS or "validation" not in run["models"][name]:
+        raise ValueError("select a fitted Kraken MLP or MLPLOB recipe")
+    backends = select_backends(recipe["family"], backend)
     count, history = stop - first, recipe["history"]
     if count * history * len(FEATURES) > MAX_INPUT_VALUES:
         raise ValueError("Kraken input buffer is too large; shorten the timing window or lead-in")
@@ -62,16 +75,18 @@ def export_workload(root, dataset_path, model_run, name, first, stop):
 
     checkpoint = model_run / name / "model.npz"
     with np.load(checkpoint, allow_pickle=False) as state:
-        model = MLP({**recipe, "device": "cpu"}, dict(state))
-        weights = ("1.weight", "1.bias", "3.weight", "3.bias")
-        with (root / "weights.bin").open("wb") as stream:
-            for key in weights:
-                np.asarray(state[key], dtype="<f4").tofile(stream)
+        model = MODELS[recipe["family"]]({**recipe, "device": "cpu"}, dict(state))
+        if "native-mlp" in backends:
+            weights = ("1.weight", "1.bias", "3.weight", "3.bias")
+            with (root / "weights.bin").open("wb") as stream:
+                for key in weights:
+                    np.asarray(state[key], dtype="<f4").tofile(stream)
 
     expected = np.concatenate([model.predict(inputs[sl]) for sl in batches(count, recipe["batch_size"])])
     if not np.isfinite(expected).all():
         raise ValueError("nonfinite checkpoint forecasts")
-    export(model.model, (1, history, len(FEATURES)), root, output_name="forecast")
+    if "onnxruntime" in backends:
+        export(model.model.eval(), (1, history, len(FEATURES)), root, output_name="forecast")
     inputs.astype("<f4", copy=False).tofile(root / "inputs.bin")
     np.save(root / "reference.npy", expected)
     mapping = np.empty(count, dtype=[("trace_id", "<u8"), ("kraken_id", "<i8")])
@@ -80,7 +95,9 @@ def export_workload(root, dataset_path, model_run, name, first, stop):
     return {
         "dataset_sha256": dataset_hash, "source_run_sha256": digest(model_run / "run.json"),
         "checkpoint_sha256": digest(checkpoint), "normalizer_sha256": digest(normalizer_path),
-        "recipe": recipe, "role": "validation", "source_scope": corpus.manifest["scope"],
+        "recipe": recipe, "backends": list(backends),
+        "parameter_count": int(sum(p.numel() for p in model.model.parameters())),
+        "role": "validation", "source_scope": corpus.manifest["scope"],
         "segment_id": int(shard["segment"][begin]), "kraken_ids_ns": [int(targets["id"][0]), int(targets["id"][-1])],
         "input_shape": [1, history, len(FEATURES)], "input_dtype": "little-endian float32",
         "forecast_units": "bps", "forecast_tolerance": run["models"][name]["tolerance"],
@@ -148,12 +165,13 @@ def run_kraken(args, output):
         arrivals = schedule[first:stop]
         lead = window["scored"] - first
         workload = export_workload(root, args.data.expanduser().resolve(), args.model_run.expanduser().resolve(),
-                                   args.recipe, first, stop)
+                                   args.recipe, first, stop, backend=getattr(args, "backend", None))
+        backends = tuple(workload["backends"])
         np.asarray(arrivals, dtype="<u8").tofile(root / "schedule.bin")
         worker = build_worker(root, args.ort_include)
         expected = np.load(root / "reference.npy", allow_pickle=False)
-        history, width = workload["recipe"]["history"], workload["recipe"]["parameters"]["width"]
-        configurations = [(backend, mode) for backend in BACKENDS for mode in ("paced", "back-to-back")]
+        history = workload["recipe"]["history"]
+        configurations = [(backend, mode) for backend in backends for mode in ("paced", "back-to-back")]
         captures, paired = [], []
         for repeat in range(args.repeats):
             forecasts = {}
@@ -162,6 +180,7 @@ def run_kraken(args, output):
             for backend, mode in configurations[shift:] + configurations[:shift]:
                 raw_name = f"r{repeat}-{backend}-{mode}.bin"
                 model_file = "weights.bin" if backend == "native-mlp" else "model.onnx"
+                width = workload["recipe"]["parameters"]["width"] if backend == "native-mlp" else 0
                 subprocess.run([
                     str(root / "kraken-replay-worker"), str(root / "schedule.bin"), str(root / "inputs.bin"),
                     str(root / model_file), str(root / raw_name), backend, mode, str(args.cpu),
@@ -174,14 +193,15 @@ def run_kraken(args, output):
                     observations, arrivals, mode, lead, expected, workload["forecast_tolerance"],
                 )
                 captures.append({"repeat": repeat, "backend": backend, "mode": mode, **job, **stats})
-            for mode in ("paced", "back-to-back"):
-                native, ort = (forecasts[backend, mode] for backend in BACKENDS)
-                difference = np.abs(native.astype(np.float64) - ort)
-                limits = workload["forecast_tolerance"]
-                if np.any(difference > limits["atol"] + limits["rtol"] * np.minimum(np.abs(native), np.abs(ort))):
-                    raise ValueError(f"paired backend forecasts disagree on repeat {repeat}, {mode}")
-                paired.append({"repeat": repeat, "mode": mode,
-                               "max_absolute_difference_bps": float(difference.max())})
+            if len(backends) == 2:
+                for mode in ("paced", "back-to-back"):
+                    native, ort = (forecasts[backend, mode] for backend in BACKENDS)
+                    difference = np.abs(native.astype(np.float64) - ort)
+                    limits = workload["forecast_tolerance"]
+                    if np.any(difference > limits["atol"] + limits["rtol"] * np.minimum(np.abs(native), np.abs(ort))):
+                        raise ValueError(f"paired backend forecasts disagree on repeat {repeat}, {mode}")
+                    paired.append({"repeat": repeat, "mode": mode,
+                                   "max_absolute_difference_bps": float(difference.max())})
         artifacts = {file.name: digest(file) for file in sorted(root.iterdir())}
         write_json(root / "run.json", {
             "version": 1, "trace": trace, "window": window, "scored_distinct": stop - window["scored"],

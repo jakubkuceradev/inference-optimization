@@ -100,11 +100,13 @@ int main(int argc, char** argv) {
         const auto warmup = number(argv[8]);
         const auto history = number(argv[9]);
         const auto width = number(argv[10]);
-        if (history == 0 || history > max_parameters / features || width == 0 ||
-            width > (max_parameters - 1) / (history * features + 2)) {
-            throw std::runtime_error("invalid MLP shape");
+        if (history == 0 || history > max_parameters / features) {
+            throw std::runtime_error("invalid Kraken history");
         }
         const auto row_size = history * features;
+        if (backend == "native-mlp" && (width == 0 || width > (max_parameters - 1) / (row_size + 2))) {
+            throw std::runtime_error("invalid MLP shape");
+        }
         const auto schedule_size = std::filesystem::file_size(argv[1]);
         if (schedule_size % sizeof(Nanoseconds) || schedule_size / sizeof(Nanoseconds) > max_input_values / row_size) {
             throw std::runtime_error("invalid or oversized Kraken replay schedule");

@@ -66,12 +66,15 @@ The paired results describe the selected windows and host; full-session
 offline estimates retain that qualification. The output also preserves
 calibration and individual repeat results when agreement fails.
 
-## Trained Kraken MLP on two CPU runtimes
+## Trained Kraken checkpoints on native CPU runtimes
 
 Use a prepared LOBSTER trace and a Kraken `prepare` and `train` pair from
-[Kraken training](kraken-training.md). Select a fitted MLP recipe and pass the
-matching ONNX Runtime headers through `--ort-include` or `ORT_INCLUDE_DIR`.
-Both backends use the same normalized FP32 windows and trained parameters.
+[Kraken training](kraken-training.md). Select a fitted MLP or MLPLOB recipe and
+pass the matching ONNX Runtime headers through `--ort-include` or
+`ORT_INCLUDE_DIR`. Plain MLP defaults to both the plain C++ reference and
+ONNX Runtime CPU; MLPLOB runs through the same native ONNX Runtime CPU worker.
+Pass `--backend onnxruntime` to run only ONNX Runtime for a matched
+cross-family capture.
 
 ```sh
 inference-replay run-kraken --trace /runs/intc-trace \
@@ -81,13 +84,14 @@ inference-replay run-kraken --trace /runs/intc-trace \
 
 This pilot uses the densest nonempty LOBSTER window, with a lead-in, and maps
 each arrival to the next eligible Kraken validation trigger in one continuous
-segment. The trace and Kraken IDs are retained in `mapping.npy`. Each backend
-runs uncompressed pacing and a matched back-to-back capture on one pinned CPU.
-The timed service includes copying the input to a reused buffer, synchronous
-inference, and reading one FP32 forecast. Feature construction, normalization,
-model export, compilation, warm-up, and capture-file writes are outside service.
-The plain C++ MLP is a reference implementation. The ONNX Runtime CPU session
-uses a single thread and prebound FP32 input and output buffers.
+segment. The trace and Kraken IDs are retained in `mapping.npy`. Each selected
+backend runs uncompressed pacing and a matched back-to-back capture on one
+pinned CPU. The timed service includes copying the input to a reused buffer,
+synchronous inference, and reading one FP32 forecast. Feature construction,
+normalization, model export, compilation, warm-up, and capture-file writes are
+outside service. The plain C++ MLP is a reference implementation for plain MLP
+recipes only. The ONNX Runtime CPU session uses a single thread and prebound
+FP32 input and output buffers.
 [ONNX Runtime I/O binding](https://onnxruntime.ai/docs/performance/tune-performance/iobinding.html)
 
 The command checks every captured forecast, including lead-in, against the saved
@@ -95,8 +99,8 @@ checkpoint evaluated in PyTorch. It atomically publishes the arrivals, input
 mapping, model artifacts, raw captures and `run.json`. The latter contains
 per-repeat summaries for observed pacing and offline FIFO simulated from
 back-to-back decision completion, plus a worker-occupancy sensitivity check.
-The report gives distinct request counts, artifact hashes and direct paired
-forecast differences for the two backends.
+The report gives distinct request counts, artifact hashes and, when both plain
+MLP backends run, direct paired forecast differences between them.
 The final field of each raw record contains FP32 forecast bits stored in a
 64-bit field. Keep these Kraken-derived artifacts in the local experiment
 store. The maximum combined paced window and lead-in is 10 seconds per

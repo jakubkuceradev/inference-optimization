@@ -28,11 +28,12 @@ def main():
     benchmark.add_argument("--window-ms", type=int, default=1000)
     benchmark.add_argument("--lead-in-ms", type=int, default=1000)
 
-    kraken = commands.add_parser("run-kraken", help="time one trained Kraken MLP on two native CPU backends")
+    kraken = commands.add_parser("run-kraken", help="time one trained Kraken checkpoint on native CPU backends")
     kraken.add_argument("--trace", required=True, type=Path)
     kraken.add_argument("--data", required=True, type=Path)
     kraken.add_argument("--model-run", required=True, type=Path)
     kraken.add_argument("--recipe", required=True)
+    kraken.add_argument("--backend", choices=("native-mlp", "onnxruntime"))
     kraken.add_argument("--output", required=True)
     kraken.add_argument("--cpu", required=True, type=int)
     kraken.add_argument("--repeats", type=int, default=3)
