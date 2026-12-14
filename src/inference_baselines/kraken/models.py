@@ -109,6 +109,7 @@ class TorchRegressor:
             if monotonic() >= deadline:
                 return best
             self.model.train()
+            training_sse = torch.zeros((), dtype=torch.float64, device=self.device)
             for indices in shuffled_batches(len(train.targets), batch_size, rng, deadline):
                 x, y = train.batch(indices)
                 optimizer.zero_grad(set_to_none=True)
@@ -117,6 +118,7 @@ class TorchRegressor:
                 loss = torch.nn.functional.mse_loss(prediction, expected)
                 if not bool(torch.isfinite(loss)):
                     raise ValueError("Nonfinite neural training loss")
+                training_sse += loss.detach() * len(y)
                 loss.backward()
                 optimizer.step()
             if monotonic() >= deadline:
@@ -124,7 +126,13 @@ class TorchRegressor:
             mse = validation_mse(self.predict, deadline)
             if mse is None:
                 return best
+            best.details["epochs"].append({
+                "epoch": epoch, "training_mse": training_sse.item() / len(train.targets),
+                "validation_mse": mse,
+            })
             if mse < best_mse:
+                if monotonic() >= deadline:
+                    return best
                 state = {key: value.detach().cpu().numpy().copy()
                          for key, value in self.model.state_dict().items()}
                 if monotonic() >= deadline:
@@ -132,7 +140,6 @@ class TorchRegressor:
                 best_mse = mse
                 best.details["selected_epoch"] = epoch
                 best.state = state
-            best.details["epochs"].append({"epoch": epoch, "validation_mse": mse})
         if monotonic() >= deadline:
             return best
         best.status = "completed"
@@ -317,7 +324,16 @@ class CatBoost:
                 eval_set=(val, validation.targets["target_bps"]), use_best_model=True,
                 callbacks=[deadline_callback],
             )
-            stopped.details["iterations"] = deadline_callback.iterations
+            curves = self.model.get_evals_result()
+            stopped.details.update(
+                iterations=deadline_callback.iterations,
+                curve=[
+                    {"iteration": i, "training_mse": train_rmse**2, "validation_mse": val_rmse**2}
+                    for i, (train_rmse, val_rmse) in enumerate(
+                        zip(curves["learn"]["RMSE"], curves["validation"]["RMSE"], strict=True), start=1
+                    )
+                ],
+            )
             if monotonic() >= deadline:
                 return stopped
             with TemporaryDirectory() as temp:
@@ -327,7 +343,7 @@ class CatBoost:
             if monotonic() >= deadline:
                 return stopped
             return Fit(state, "completed", {
-                "iterations": deadline_callback.iterations,
+                **stopped.details,
                 "selected_iteration": self.model.get_best_iteration() + 1,
                 "tree_count": self.model.tree_count_,
             })

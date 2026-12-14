@@ -47,26 +47,41 @@ def positive_int(value, name):
 
 
 def intervals_from(plan):
+    scope = plan.get("scope", "pilot")
+    if scope not in ("pilot", "development"):
+        raise ValueError(f"Unrecognized data scope: {scope}")
     intervals = {}
     for role in ROLES:
-        warmup, start, end = (ns(plan[role][key]) for key in ("warmup", "start", "end"))
-        if not ns("2026-01-01T00:00:00Z") <= warmup <= start < end:
-            raise ValueError(f"Invalid {role} interval")
-        intervals[role] = (warmup, start, end)
-    if intervals["train"][2] > intervals["validation"][0]:
-        raise ValueError("Training must finish before validation reconstruction begins")
-    scope = plan.get("scope", "pilot")
-    if scope == "pilot":
-        if intervals["validation"][2] > DEVELOPMENT["train"][1]:
-            raise ValueError("Both pilot intervals must be inside benchmark training dates")
-    elif scope == "development":
-        for role, (warmup, start, end) in intervals.items():
-            first, last = DEVELOPMENT[role]
+        specs = plan[role] if isinstance(plan[role], list) else [plan[role]]
+        if not specs:
+            raise ValueError(f"At least one {role} source slice is required")
+        first, last = DEVELOPMENT["train" if scope == "pilot" else role]
+        previous_end = first
+        intervals[role] = []
+        for spec in specs:
+            warmup, start, end = (ns(spec[key]) for key in ("warmup", "start", "end"))
             if not first <= warmup <= start < end <= last:
-                raise ValueError(f"Source interval outside benchmark {role} dates")
-    else:
-        raise ValueError(f"Unrecognized data scope: {scope}")
+                raise ValueError(f"Source interval outside benchmark {'train' if scope == 'pilot' else role} dates")
+            if warmup < previous_end:
+                raise ValueError(f"{role} source slices overlap or are out of order")
+            intervals[role].append((warmup, start, end))
+            previous_end = end
+    if intervals["train"][-1][2] > intervals["validation"][0][0]:
+        raise ValueError("Training must finish before validation reconstruction begins")
     return intervals
+
+
+def role_snapshots(catalog, intervals, max_gap, audit):
+    offset = 0
+    for interval, slice_audit in zip(intervals, audit, strict=True):
+        count = 0
+        for timestamp, segment, top in snapshots(catalog, interval, max_gap, slice_audit):
+            count += 1
+            yield timestamp, offset + segment, top
+        for segment in slice_audit["segments"]:
+            segment["id"] += offset
+        offset += len(slice_audit["segments"])
+        slice_audit["triggers"] = count
 
 
 def coordinates(top):
@@ -102,15 +117,20 @@ def prepare(source, output):
     ledgers = [source.parent / path for path in plan["ledgers"]]
     if not ledgers:
         raise ValueError("At least one acquisition ledger is required")
-    catalog, evidence = ledger_objects(ledgers, intervals)
+    catalog, evidence = ledger_objects(ledgers, (interval for role in ROLES for interval in intervals[role]))
     with activity(), publish(output) as stage:
-        audit = {role: {} for role in ROLES}
+        audit = {}
+        manifest_intervals = {}
         shards = {}
         for role in ROLES:
-            records = snapshots(catalog, intervals[role], max_gap, audit[role])
+            slice_audits = [{} for _ in intervals[role]]
+            multiple = isinstance(plan[role], list)
+            audit[role] = slice_audits if multiple else slice_audits[0]
+            manifest_intervals[role] = intervals[role] if multiple else intervals[role][0]
+            records = role_snapshots(catalog, intervals[role], max_gap, slice_audits)
             shards[role] = write_snapshots(stage / f"{role}.bin", records, audit[role])
         write_json(stage / "dataset.json", {
-            "version": 1, "market": MARKET, "source_plan": plan, "intervals_ns": intervals,
+            "version": 1, "market": MARKET, "source_plan": plan, "intervals_ns": manifest_intervals,
             "ledgers": evidence, "audit": audit, "shards": shards, "features": FEATURES,
             "scope": plan.get("scope", "pilot"), "software": provenance(),
             "parquet_reader_version": version("pyarrow"),

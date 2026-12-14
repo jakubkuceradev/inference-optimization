@@ -18,7 +18,7 @@ the installed environment is active. Keep data and run directories outside
 checkouts. Set CPU BLAS thread environment variables before launching if
 changing the default of one.
 
-## Prepare two bounded development slices
+## Prepare bounded development slices
 
 Use a source JSON file with the archive's acquisition ledger and UTC interval
 bounds. Ledger paths may be relative to the source JSON file. The example uses
@@ -46,7 +46,12 @@ the January 8–14 weekly ledger and the slices verified in the pilot.
 inference-kraken prepare --source /runs/kraken-source.json --output /runs/kraken-data
 ```
 
-The roles reconstruct independently. UTC bounds support nanosecond precision.
+Each role also accepts an ordered list of slice objects with the same keys.
+Warm-up through end must be nonoverlapping across slices. Reconstruction
+restarts at every slice, and no feature history or target crosses slices.
+For a list, the manifest reports the UTC bounds and audit for each slice in
+order, including any slices that emitted zero triggers. Each role must
+produce data. UTC bounds support nanosecond precision.
 The warm-up interval builds the book
 before the first eligible trigger. It supplies no eligible feature history.
 The reader hashes each used object, checks hourly bounds with the acquisition's
@@ -146,9 +151,14 @@ windows. Every eligible validation ID is scored. Fixed input batches and
 reference outputs are stored with numerical weights and checked in a fresh
 CPU process. Verification requires a fitted checkpoint for each recipe.
 
+Neural fits record optimization-batch training MSE and full matched validation
+MSE for each completed epoch. CatBoost records training and validation MSE
+per boosting round. The training figures describe different points in each
+optimizer's fit and are intended for learning curves within a family.
+
 The fit checks its time budget between batches and at fit completion.
 Preparation, artifact publication, and scoring the selected model are
-separate. A budget-stopped MLP can retain its best fully scored epoch. Ridge
+separate. A budget-stopped neural fit can retain its best fully scored epoch. Ridge
 needs the full fit to publish a checkpoint. The pilot MLP accepts up to four
 million parameters and 16 million hidden activations per batch. Changing a
 recipe or data requires a new output directory. Matching runs with a

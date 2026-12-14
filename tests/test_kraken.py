@@ -138,6 +138,47 @@ class KrakenPipelineTest(unittest.TestCase):
         self.assertAlmostEqual(normalizer["mean"][1], np.mean(np.log1p([2, 2, 4, 2, 1])), places=6)
         self.invoke("verify", "--run", run)
 
+    def test_disjoint_source_slices_never_share_history_or_targets(self):
+        self.fixture()
+        edge = self.t0 + self.hour
+        self.plan["train"] = [
+            {"warmup": "2026-01-08T00:59:59Z", "start": "2026-01-08T00:59:59Z",
+             "end": "2026-01-08T01:00:00.15Z"},
+            {"warmup": "2026-01-08T01:00:01.3Z", "start": "2026-01-08T01:00:01.5Z",
+             "end": "2026-01-08T01:00:02Z"},
+        ]
+        data = self.prepare("sliced")
+        manifest = json.loads((data / "dataset.json").read_text())
+        self.assertEqual([x["triggers"] for x in manifest["audit"]["train"]], [4, 3])
+        run = self.train(data, "run")
+        train = np.load(run / "train-targets.npy")
+        self.assertFalse(any((train["id"] < edge + 150_000_000)
+                             & (train["endpoint"] >= edge + 1_500_000_000)))
+        report = json.loads((run / "run.json").read_text())
+        self.assertEqual(report["coverage"]["train"]["eligible"], 3)
+        fit = report["models"]["mlp"]["fit"]
+        self.assertEqual(len(fit["epochs"]), 2)
+        for epoch in fit["epochs"]:
+            self.assertTrue(np.isfinite(epoch["training_mse"]))
+            self.assertTrue(np.isfinite(epoch["validation_mse"]))
+
+    def test_source_slice_overlap_and_holdout_are_rejected(self):
+        from inference_baselines.kraken.data import intervals_from
+
+        self.plan["train"] = [self.plan["train"]] * 2
+        with self.assertRaisesRegex(ValueError, "overlap"):
+            intervals_from(self.plan)
+        self.plan["train"] = self.plan["train"][:1]
+        self.plan["scope"] = "development"
+        self.plan["validation"] = [
+            {"warmup": "2026-04-17T00:00:00Z", "start": "2026-04-17T00:00:01Z",
+             "end": "2026-04-17T00:00:02Z"},
+            {"warmup": "2026-05-21T00:00:00Z", "start": "2026-05-21T00:00:01Z",
+             "end": "2026-05-21T00:00:02Z"},
+        ]
+        with self.assertRaisesRegex(ValueError, "outside benchmark validation dates"):
+            intervals_from(self.plan)
+
     def test_validation_changes_do_not_change_train_index_or_normalizer(self):
         self.fixture()
         first = self.train(self.prepare("first"), "run-one")
@@ -267,8 +308,39 @@ class KrakenPipelineTest(unittest.TestCase):
             result = model.fit(train, None, lambda *_: next(losses), deadline=1)
         self.assertEqual(result.status, "budget-stopped")
         self.assertEqual(result.details["selected_epoch"], 1)
+        self.assertEqual([row["validation_mse"] for row in result.details["epochs"]], [2.0, 1.0])
         for key, values in result.state.items():
             np.testing.assert_array_equal(values, saved[0][key])
+
+    def test_neural_curve_keeps_last_validation_batch_that_expires_fit(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+
+        from inference_baselines.kraken.models import MLP
+        from inference_baselines.kraken.training import score
+
+        recipe = {"history": 1, "seed": 42, "device": "cpu", "batch_size": 1, "epochs": 1,
+                  "parameters": {"width": 4, "learning_rate": 0.001}}
+        model = MLP(recipe)
+        sample = np.zeros((1, 1, 40), dtype=np.float32)
+        windows = SimpleNamespace(targets=[0], batch=lambda _: (sample, np.zeros(1)))
+        clock = [0]
+
+        def validation(predict, deadline):
+            def final_batch(x):
+                forecast = predict(x)
+                clock[0] = 2
+                return forecast
+
+            return score(final_batch, windows, 1, deadline=deadline)[0]
+
+        with patch("inference_baselines.kraken.models.monotonic", side_effect=lambda: clock[0]), \
+                patch("inference_baselines.kraken.training.monotonic", side_effect=lambda: clock[0]), \
+                patch.object(model.model, "state_dict", side_effect=AssertionError("checkpoint after deadline")):
+            fit = model.fit(windows, windows, validation, deadline=1)
+        self.assertEqual(fit.status, "budget-stopped")
+        self.assertIsNone(fit.state)
+        self.assertEqual([row["epoch"] for row in fit.details["epochs"]], [1])
 
     def test_training_shuffle_covers_all_ids_with_bounded_allocations(self):
         from inference_baselines.kraken.models import shuffled_batches
@@ -343,8 +415,43 @@ class KrakenPipelineTest(unittest.TestCase):
     def test_catboost_native_checkpoint_reloads_with_matched_targets(self):
         run, report = self.family_fixture({"catboost"})
         self.assertIn("catboost", report["bindings"]["software"]["dependency_versions"])
+        fit = report["models"]["catboost"]["fit"]
+        self.assertEqual(len(fit["curve"]), fit["iterations"])
+        selected = min(fit["curve"], key=lambda row: row["validation_mse"])
+        self.assertEqual(selected["iteration"], fit["selected_iteration"])
+        self.assertTrue(all(np.isfinite(row["training_mse"]) for row in fit["curve"]))
         with np.load(run / "catboost/model.npz", allow_pickle=False) as checkpoint:
             self.assertEqual(checkpoint["cbm"].dtype, np.dtype("uint8"))
+
+    @unittest.skipUnless(importlib.util.find_spec("catboost"), "Trees extra is required")
+    def test_catboost_retains_curve_when_round_expires_fit(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+
+        from inference_baselines.kraken.models import CatBoost, CatBoostDeadline
+
+        recipe = {"epochs": 3, "seed": 42, "batch_size": 4,
+                  "parameters": {"depth": 2, "learning_rate": 0.1}}
+        x = np.arange(160, dtype=np.float32).reshape(4, 1, 40)
+        targets = np.zeros(4, dtype=[("target_bps", "f8")])
+        targets["target_bps"] = np.arange(4)
+        windows = SimpleNamespace(history=1, targets=targets,
+                                  batch=lambda sl: (x[sl], targets["target_bps"][sl]))
+        clock = [0]
+        after_iteration = CatBoostDeadline.after_iteration
+
+        def expire(callback, info):
+            clock[0] = 2
+            return after_iteration(callback, info)
+
+        with patch("inference_baselines.kraken.models.monotonic", side_effect=lambda: clock[0]), \
+                patch.object(CatBoostDeadline, "after_iteration", expire):
+            fit = CatBoost(recipe).fit(windows, windows, None, deadline=1)
+        self.assertEqual(fit.status, "budget-stopped")
+        self.assertIsNone(fit.state)
+        self.assertEqual(fit.details["iterations"], 1)
+        self.assertEqual([point["iteration"] for point in fit.details["curve"]], [1])
+        self.assertTrue(np.isfinite(fit.details["curve"][0]["validation_mse"]))
 
     def test_sequence_recipes_reject_collapsed_mixers_and_oversized_tcn(self):
         from inference_baselines.kraken.models import MODELS

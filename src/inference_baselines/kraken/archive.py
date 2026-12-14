@@ -44,7 +44,7 @@ def utc_hour(timestamp):
 
 def ledger_objects(ledgers, intervals):
     """Select declared hourly objects using only the archive's acquisition ledgers."""
-    wanted = {hour for warmup, _, end in intervals.values()
+    wanted = {hour for warmup, _, end in intervals
               for hour in range(warmup // HOUR * HOUR, end, HOUR)}
     catalog = {}
     evidence = []

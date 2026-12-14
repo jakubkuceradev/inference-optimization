@@ -71,8 +71,6 @@ def score(predict, windows, batch_size, path=None, deadline=None):
             predictions["endpoint"][sl] = windows.targets["endpoint"][sl]
             predictions["target_bps"][sl] = y
             predictions["prediction_bps"][sl] = forecast
-    if deadline is not None and monotonic() >= deadline:
-        return None, None
     if predictions is not None:
         predictions.flush()
     return sse / n, sae / n
