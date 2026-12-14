@@ -448,13 +448,14 @@ class KrakenPipelineTest(unittest.TestCase):
         np.testing.assert_array_equal(ids["trace_id"], [0, 1, 2, 3])
         self.assertTrue(np.all(np.diff(ids["kraken_id"]) > 0))
 
-    def test_native_replay_runs_mlplob_and_matches_inputs_with_mlp_ort(self):
+    def test_native_replay_runs_neural_families_with_matched_inputs(self):
         headers = Path(os.environ.get("ORT_INCLUDE_DIR", "/nonexistent"))
         if not (headers / "onnxruntime_cxx_api.h").is_file():
             self.skipTest("Native replay requires ORT_INCLUDE_DIR")
         from inference_baselines.replay.trace import UINT64
 
-        run, _ = self.family_fixture({"mlp", "mlplob"})
+        families = ("mlp", "mlplob", "tcn", "gru", "tlob")
+        run, _ = self.family_fixture(set(families))
         trace = self.root / "trace"
         trace.mkdir()
         schedule = trace / "arrivals.bin"
@@ -476,7 +477,8 @@ class KrakenPipelineTest(unittest.TestCase):
         self.assertFalse((self.root / "bad-backend").exists())
 
         outputs = {}
-        for recipe, extra in (("mlp", ["--backend", "onnxruntime"]), ("mlplob", [])):
+        for recipe in families:
+            extra = ["--backend", "onnxruntime"] if recipe == "mlp" else []
             out = self.root / f"timing-{recipe}"
             result = subprocess.run([*common, "--recipe", recipe, *extra, "--output", str(out)],
                                     capture_output=True, text=True, timeout=60)
@@ -497,8 +499,9 @@ class KrakenPipelineTest(unittest.TestCase):
                 self.assertEqual(job["completed"], 4)
             outputs[recipe] = out
 
-        for shared in ("inputs.bin", "schedule.bin", "mapping.npy"):
-            self.assertEqual(digest(outputs["mlp"] / shared), digest(outputs["mlplob"] / shared))
+        for recipe in families[1:]:
+            for shared in ("inputs.bin", "schedule.bin", "mapping.npy"):
+                self.assertEqual(digest(outputs["mlp"] / shared), digest(outputs[recipe] / shared))
 
     def test_preset_neural_recipes_train_and_reload_with_matched_targets(self):
         self.family_fixture({"ridge", "mlp", "mlplob", "tcn", "gru", "tlob"})

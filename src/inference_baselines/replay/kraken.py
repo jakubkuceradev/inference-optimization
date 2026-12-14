@@ -12,14 +12,20 @@ from .run import TOLERANCE, environment
 from .trace import load_trace, select_segments
 
 BACKENDS = ("native-mlp", "onnxruntime")
-FAMILY_BACKENDS = {"mlp": ("native-mlp", "onnxruntime"), "mlplob": ("onnxruntime",)}
+FAMILY_BACKENDS = {
+    "mlp": ("native-mlp", "onnxruntime"),
+    "mlplob": ("onnxruntime",),
+    "tcn": ("onnxruntime",),
+    "gru": ("onnxruntime",),
+    "tlob": ("onnxruntime",),
+}
 MAX_INPUT_VALUES = 16_000_000
 
 
 def select_backends(family, requested=None):
     supported = FAMILY_BACKENDS.get(family)
     if supported is None:
-        raise ValueError("select a fitted Kraken MLP or MLPLOB recipe")
+        raise ValueError("select a fitted Kraken neural recipe (mlp, mlplob, tcn, gru, or tlob)")
     if requested is None:
         return supported
     if requested not in supported:
@@ -44,7 +50,7 @@ def export_workload(root, dataset_path, model_run, name, first, stop, backend=No
         raise ValueError("the timing pilot requires a development dataset")
     recipe = next((r for r in run["bindings"]["config"]["recipes"] if r["name"] == name), None)
     if recipe is None or recipe["family"] not in FAMILY_BACKENDS or "validation" not in run["models"][name]:
-        raise ValueError("select a fitted Kraken MLP or MLPLOB recipe")
+        raise ValueError("select a fitted Kraken neural recipe (mlp, mlplob, tcn, gru, or tlob)")
     backends = select_backends(recipe["family"], backend)
     count, history = stop - first, recipe["history"]
     if count * history * len(FEATURES) > MAX_INPUT_VALUES:

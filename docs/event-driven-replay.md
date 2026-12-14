@@ -69,12 +69,12 @@ calibration and individual repeat results when agreement fails.
 ## Trained Kraken checkpoints on native CPU runtimes
 
 Use a prepared LOBSTER trace and a Kraken `prepare` and `train` pair from
-[Kraken training](kraken-training.md). Select a fitted MLP or MLPLOB recipe and
-pass the matching ONNX Runtime headers through `--ort-include` or
-`ORT_INCLUDE_DIR`. Plain MLP defaults to both the plain C++ reference and
-ONNX Runtime CPU; MLPLOB runs through the same native ONNX Runtime CPU worker.
-Pass `--backend onnxruntime` to run only ONNX Runtime for a matched
-cross-family capture.
+[Kraken training](kraken-training.md). Select a fitted neural recipe (`mlp`,
+`mlplob`, `tcn`, `gru`, or `tlob`) and pass the matching ONNX Runtime headers
+through `--ort-include` or `ORT_INCLUDE_DIR`. Plain MLP defaults to both the
+plain C++ reference and ONNX Runtime CPU; the other neural families run through
+the same native ONNX Runtime CPU worker. Pass `--backend onnxruntime` to run
+only ONNX Runtime for a matched cross-family capture.
 
 ```sh
 inference-replay run-kraken --trace /runs/intc-trace \
