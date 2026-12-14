@@ -105,6 +105,7 @@ class TorchRegressor:
         rng = np.random.default_rng(self.recipe["seed"])
         best_mse = float("inf")
         batch_size = self.recipe["batch_size"]
+        patience = self.recipe.get("patience")
         for epoch in range(1, self.recipe["epochs"] + 1):
             if monotonic() >= deadline:
                 return best
@@ -140,6 +141,9 @@ class TorchRegressor:
                 best_mse = mse
                 best.details["selected_epoch"] = epoch
                 best.state = state
+            if patience is not None and epoch - best.details["selected_epoch"] >= patience:
+                best.details["stop_reason"] = "patience"
+                break
         if monotonic() >= deadline:
             return best
         best.status = "completed"
@@ -311,7 +315,7 @@ class CatBoost:
         stopped = Fit(None, "budget-stopped", {})
         elements = (len(train.targets) + len(validation.targets)) * train.history * len(FEATURES)
         if elements > 32_000_000:
-            raise ValueError("CatBoost train and validation matrices exceed 32M values. Use a smaller slice or training cap.")
+            raise ValueError("CatBoost train and validation matrices exceed 32M values. Lower selection_cap or train_cap.")
         x = self.matrix(train, deadline)
         if x is None:
             return stopped
@@ -322,7 +326,7 @@ class CatBoost:
             self.model.fit(
                 x, train.targets["target_bps"],
                 eval_set=(val, validation.targets["target_bps"]), use_best_model=True,
-                callbacks=[deadline_callback],
+                callbacks=[deadline_callback], early_stopping_rounds=self.recipe.get("patience"),
             )
             curves = self.model.get_evals_result()
             stopped.details.update(
@@ -346,6 +350,7 @@ class CatBoost:
                 **stopped.details,
                 "selected_iteration": self.model.get_best_iteration() + 1,
                 "tree_count": self.model.tree_count_,
+                "stop_reason": "patience" if deadline_callback.iterations < self.recipe["epochs"] else "epoch-cap",
             })
         except self.error as error:
             raise ValueError(str(error)) from error

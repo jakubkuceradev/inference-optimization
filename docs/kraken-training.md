@@ -110,7 +110,7 @@ CatBoost interprets `epochs` as boosting rounds. It selects a tree count by
 validation RMSE on the same IDs used by the shared evaluator, and stores its
 native CBM bytes inside `model.npz`. The CPU fit checks its time budget between
 boosting rounds. Its two in-memory feature matrices have a combined 32-million
-value limit. Keep development slices and the training cap within that limit.
+value limit. Keep the training cap and checkpoint selection within that limit.
 [CatBoost fit documentation](https://catboost.ai/docs/en/concepts/python-reference_catboostregressor_fit)
 
 ## Fit and verify
@@ -147,7 +147,14 @@ shorter-history recipe uses the suffix of each corresponding window. The
 optional cap selects evenly spaced eligible training IDs, after labels are
 formed. MLP training shuffles within bounded blocks and rotates the starting
 block each epoch for larger runs. Normalization uses the union of snapshots in the retained training
-windows. Every eligible validation ID is scored. Fixed input batches and
+windows. Set optional `selection_cap` on a run to use evenly spaced
+chronological validation IDs for checkpoint selection in all iterative
+recipes. The run saves those targets when it takes a subset. Its selected
+checkpoints and the zero-return baseline always score every eligible
+validation ID. This keeps CatBoost's in-memory evaluation matrix bounded
+independently of post-fit scoring. Use optional per-recipe `patience` to stop
+after consecutive epochs or CatBoost rounds without a new validation best.
+The epoch cap and fit deadline still apply. Fixed input batches and
 reference outputs are stored with numerical weights and checked in a fresh
 CPU process. Verification requires a fitted checkpoint for each recipe.
 

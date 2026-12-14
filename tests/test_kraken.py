@@ -372,7 +372,7 @@ class KrakenPipelineTest(unittest.TestCase):
                 self.assertEqual(prediction.shape, (2,))
                 self.assertTrue(np.isfinite(prediction).all())
 
-    def family_fixture(self, families):
+    def family_fixture(self, families, selection_cap=None):
         for hour, base in ((0, 10000), (2, 20000)):
             start = self.t0 + hour * self.hour
             if hour == 0:
@@ -390,6 +390,8 @@ class KrakenPipelineTest(unittest.TestCase):
         preset = Path(__file__).resolve().parents[1] / "src/inference_baselines/configs/kraken-family-pilot.json"
         config = json.loads(preset.read_text())
         config["recipes"] = [recipe for recipe in config["recipes"] if recipe["family"] in families]
+        if selection_cap is not None:
+            config["selection_cap"] = selection_cap
         config_path = self.root / "recipes.json"
         config_path.write_text(json.dumps(config))
         run = self.root / "family-run"
@@ -411,6 +413,40 @@ class KrakenPipelineTest(unittest.TestCase):
     def test_preset_neural_recipes_train_and_reload_with_matched_targets(self):
         self.family_fixture({"ridge", "mlp", "mlplob", "tcn", "gru", "tlob"})
 
+    def test_checkpoint_selection_subset_preserves_full_validation_forecasts(self):
+        families = {"mlp"}
+        if importlib.util.find_spec("catboost"):
+            families.add("catboost")
+        run, report = self.family_fixture(families, selection_cap=5)
+        full = np.load(run / "validation-targets.npy")
+        selected = np.load(run / "selection-targets.npy")
+        expected = full[np.linspace(0, len(full) - 1, 5, dtype=np.int64)]
+        np.testing.assert_array_equal(selected, expected)
+        self.assertEqual(report["checkpoint_selection"]["count"], len(selected))
+        for family in families:
+            forecast = np.load(run / family / "predictions.npy")
+            choose = np.searchsorted(full["id"], selected["id"])
+            mse = float(np.mean((forecast["prediction_bps"][choose] - selected["target_bps"])**2))
+            fit = report["models"][family]["fit"]
+            curve = fit["epochs"] if family == "mlp" else fit["curve"]
+            self.assertAlmostEqual(mse, min(row["validation_mse"] for row in curve), places=5)
+            self.assertEqual(len(forecast), len(full))
+
+    def test_neural_patience_keeps_best_epoch_through_plateau(self):
+        from types import SimpleNamespace
+        from inference_baselines.kraken.models import MLP
+
+        recipe = {"history": 1, "seed": 42, "device": "cpu", "batch_size": 1,
+                  "epochs": 10, "patience": 2,
+                  "parameters": {"width": 4, "learning_rate": 0.001}}
+        sample = np.zeros((1, 1, 40), dtype=np.float32)
+        train = SimpleNamespace(targets=[0], batch=lambda _: (sample, np.zeros(1)))
+        losses = iter([2.0, 1.0, 1.0, 1.01])
+        fit = MLP(recipe).fit(train, None, lambda *_: next(losses), deadline=float("inf"))
+        self.assertEqual(fit.status, "completed")
+        self.assertEqual(fit.details["selected_epoch"], 2)
+        self.assertEqual(len(fit.details["epochs"]), 4)
+
     @unittest.skipUnless(importlib.util.find_spec("catboost"), "Trees extra is required")
     def test_catboost_native_checkpoint_reloads_with_matched_targets(self):
         run, report = self.family_fixture({"catboost"})
@@ -422,6 +458,31 @@ class KrakenPipelineTest(unittest.TestCase):
         self.assertTrue(all(np.isfinite(row["training_mse"]) for row in fit["curve"]))
         with np.load(run / "catboost/model.npz", allow_pickle=False) as checkpoint:
             self.assertEqual(checkpoint["cbm"].dtype, np.dtype("uint8"))
+
+    @unittest.skipUnless(importlib.util.find_spec("catboost"), "Trees extra is required")
+    def test_catboost_patience_retains_the_best_tree_count(self):
+        from types import SimpleNamespace
+        from inference_baselines.kraken.models import CatBoost
+
+        feature = np.linspace(-1, 1, 128, dtype=np.float32)
+        x = np.broadcast_to(feature[:, None, None], (len(feature), 1, 40)).copy()
+        train = SimpleNamespace(history=1, targets={"target_bps": feature},
+                                batch=lambda sl: (x[sl], feature[sl]))
+        validation = SimpleNamespace(history=1, targets={"target_bps": -feature},
+                                     batch=lambda sl: (x[sl], -feature[sl]))
+        recipe = {"epochs": 20, "patience": 3, "seed": 42, "batch_size": 32,
+                  "parameters": {"depth": 2, "learning_rate": 0.1}}
+        # Matrix loading uses target count, positional feature batches, and
+        # named labels, just as the real disk-backed window interface does.
+        for windows in (train, validation):
+            targets = np.empty(len(feature), dtype=[("target_bps", "f8")])
+            targets["target_bps"] = windows.targets["target_bps"]
+            windows.targets = targets
+        fit = CatBoost(recipe).fit(train, validation, None, deadline=float("inf"))
+        self.assertEqual(fit.status, "completed")
+        self.assertEqual(fit.details["stop_reason"], "patience")
+        self.assertEqual(fit.details["tree_count"], 1)
+        self.assertEqual(fit.details["iterations"], 4)
 
     @unittest.skipUnless(importlib.util.find_spec("catboost"), "Trees extra is required")
     def test_catboost_retains_curve_when_round_expires_fit(self):

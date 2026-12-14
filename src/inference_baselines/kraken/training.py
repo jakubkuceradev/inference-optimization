@@ -37,6 +37,10 @@ def recipes_from(config):
             positive_int(recipe[key], key)
         if recipe["history"] * recipe["batch_size"] * len(FEATURES) > 16_000_000:
             raise ValueError(f"Feature batch is too large for {name}")
+        if "patience" in recipe:
+            positive_int(recipe["patience"], "patience")
+            if recipe["family"] == "ridge":
+                raise ValueError(f"Patience requires an iterative fit for {name}")
         seconds = recipe["seconds"]
         if type(seconds) not in (int, float) or not math.isfinite(seconds) or seconds <= 0:
             raise ValueError(f"Invalid fit budget for {name}")
@@ -85,7 +89,7 @@ def evaluation_windows(corpus, role, records, normalizer, history):
     return Windows(corpus.shards[role], records[role], normalizer, history)
 
 
-def model_run(root, recipe, corpus, records, normalizer, zero):
+def model_run(root, recipe, corpus, records, selection, normalizer, zero):
     path = root / recipe["name"]
     path.mkdir()
     started = monotonic()
@@ -97,14 +101,15 @@ def model_run(root, recipe, corpus, records, normalizer, zero):
     try:
         model = family(recipe)
         train_windows = evaluation_windows(corpus, "train", records, normalizer, recipe["history"])
-        validation = evaluation_windows(corpus, "validation", records, normalizer, recipe["history"])
+        selected = Windows(corpus.shards["validation"], selection, normalizer, recipe["history"])
 
         def validation_mse(predict, deadline):
-            return score(predict, validation, recipe["batch_size"], deadline=deadline)[0]
+            return score(predict, selected, recipe["batch_size"], deadline=deadline)[0]
 
-        result = model.fit(train_windows, validation, validation_mse, deadline)
+        result = model.fit(train_windows, selected, validation_mse, deadline)
         report.update(status=result.status, fit=result.details, fit_seconds=monotonic() - started)
         if result.state is not None:
+            validation = evaluation_windows(corpus, "validation", records, normalizer, recipe["history"])
             clean = family(recipe, result.state)
             mse, mae = score(clean.predict, validation, recipe["batch_size"], path / "predictions.npy")
             np.savez(path / "model.npz", **result.state)
@@ -152,6 +157,9 @@ def train(data, config, output):
     cap = config.get("train_cap")
     if cap is not None:
         positive_int(cap, "train_cap")
+    selection_cap = config.get("selection_cap")
+    if selection_cap is not None:
+        positive_int(selection_cap, "selection_cap")
     history = max(recipe["history"] for recipe in recipes)
     output = external(output)
     corpus = Dataset(data)
@@ -182,6 +190,13 @@ def train(data, config, output):
                 cap if role == "train" else None,
             )
             coverage[role]["elapsed_horizon"] = horizon_summary(records[role])
+        selection = records["validation"]
+        selection_path = "validation-targets.npy"
+        if selection_cap is not None and selection_cap < len(selection):
+            ordinals = np.linspace(0, len(selection) - 1, selection_cap, dtype=np.int64)
+            selection = selection[ordinals]
+            selection_path = "selection-targets.npy"
+            np.save(stage / selection_path, selection)
         normalizer = normalization(corpus.shards["train"], records["train"], history)
         write_json(stage / "normalizer.json", normalizer)
         zero_path = stage / "zero"
@@ -190,9 +205,13 @@ def train(data, config, output):
         zero_mse, zero_mae = score(None, validation, 512, zero_path / "predictions.npy")
         models = {"zero": {"status": "completed", "validation": metrics(zero_mse, zero_mae, zero_mse)}}
         for recipe in recipes:
-            models[recipe["name"]] = model_run(stage, recipe, corpus, records, normalizer, zero_mse)
+            models[recipe["name"]] = model_run(stage, recipe, corpus, records, selection, normalizer, zero_mse)
         report = {"version": 1, "bindings": bindings, "scope": corpus.manifest["scope"],
                   "target": "future mid-price log return in basis points", "selection": "minimum validation MSE",
+                  "checkpoint_selection": {
+                      "count": len(selection), "targets": selection_path,
+                      "sampling": "evenly spaced chronological ordinals" if selection is not records["validation"] else "all",
+                  },
                   "comparison_history": history, "horizon_triggers": horizon, "coverage": coverage,
                   "train_sampling": "evenly spaced chronological ordinals before fitting", "models": models,
                   "artifacts": artifact_hashes(stage)}
