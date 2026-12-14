@@ -1,0 +1,41 @@
+{
+  "horizon": 10,
+  "train_cap": 4096,
+  "recipes": [
+    {
+      "name": "ridge", "family": "ridge", "history": 16, "device": "cpu",
+      "seed": 42, "batch_size": 256, "epochs": 1, "seconds": 20,
+      "parameters": {"alpha": 1}
+    },
+    {
+      "name": "mlp", "family": "mlp", "history": 16, "device": "cpu",
+      "seed": 42, "batch_size": 128, "epochs": 4, "seconds": 20,
+      "parameters": {"width": 16, "learning_rate": 0.001}
+    },
+    {
+      "name": "mlplob", "family": "mlplob", "history": 16, "device": "cpu",
+      "seed": 42, "batch_size": 128, "epochs": 4, "seconds": 20,
+      "parameters": {"width": 16, "layers": 1, "learning_rate": 0.001}
+    },
+    {
+      "name": "tcn", "family": "tcn", "history": 16, "device": "cpu",
+      "seed": 42, "batch_size": 128, "epochs": 4, "seconds": 20,
+      "parameters": {"width": 16, "layers": 3, "kernel_size": 3, "learning_rate": 0.001}
+    },
+    {
+      "name": "gru", "family": "gru", "history": 16, "device": "cpu",
+      "seed": 42, "batch_size": 128, "epochs": 4, "seconds": 20,
+      "parameters": {"width": 16, "layers": 1, "learning_rate": 0.001}
+    },
+    {
+      "name": "tlob", "family": "tlob", "history": 16, "device": "cpu",
+      "seed": 42, "batch_size": 128, "epochs": 4, "seconds": 20,
+      "parameters": {"width": 16, "layers": 1, "heads": 2, "learning_rate": 0.001}
+    },
+    {
+      "name": "catboost", "family": "catboost", "history": 16, "device": "cpu",
+      "seed": 42, "batch_size": 128, "epochs": 32, "seconds": 20,
+      "parameters": {"depth": 4, "learning_rate": 0.05}
+    }
+  ]
+}

@@ -11,7 +11,9 @@ class MLPLOB(nn.Module):
                  num_features: int,
                  dataset_type: str,
                  intermediate_expansion: int = 4,
-                 final_expansion: int = 2
+                 final_expansion: int = 2,
+                 output_dim: int = 3,
+                 feature_std_floor: float | None = None,
                  ) -> None:
         super().__init__()
 
@@ -21,7 +23,7 @@ class MLPLOB(nn.Module):
         self.layers = nn.ModuleList()
         self.order_type_embedder = nn.Embedding(3, 1)
         self.first_layer = nn.Linear(num_features, hidden_dim)
-        self.norm_layer = BiN(num_features, seq_size)
+        self.norm_layer = BiN(num_features, seq_size, feature_std_floor)
         self.layers.append(self.first_layer)
         self.layers.append(nn.GELU())
         for i in range(num_layers):
@@ -38,7 +40,7 @@ class MLPLOB(nn.Module):
             self.final_layers.append(nn.Linear(total_dim, total_dim//4))
             self.final_layers.append(nn.GELU())
             total_dim = total_dim//4
-        self.final_layers.append(nn.Linear(total_dim, 3))
+        self.final_layers.append(nn.Linear(total_dim, output_dim))
 
     def forward(self, input):
         if self.dataset_type == "LOBSTER":

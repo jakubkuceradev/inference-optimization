@@ -1,12 +1,16 @@
 """Model-specific fits using the shared normalized window interface."""
 
 from dataclasses import dataclass
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from time import monotonic
 
 import numpy as np
 import torch
 
+from ..model import MLPLOB
 from .data import FEATURES
+from .sequence import DualAxisTLOB, TemporalConvNet, WindowGRU
 
 
 @dataclass
@@ -51,7 +55,7 @@ class Ridge:
         self.state = state
         self.alpha = float(recipe["parameters"]["alpha"])
 
-    def fit(self, train, validation_mse, deadline):
+    def fit(self, train, validation, validation_mse, deadline):
         if monotonic() >= deadline:
             return Fit(None, "budget-stopped", {"training_windows_processed": 0})
         dimension = train.history * len(FEATURES) + 1
@@ -81,35 +85,19 @@ class Ridge:
         return x.reshape(len(x), -1).astype(np.float64) @ weight[:-1] + weight[-1]
 
 
-class MLP:
-    @staticmethod
-    def validate(recipe):
-        width = recipe["parameters"]["width"]
-        if type(width) is not int or width < 1:
-            raise ValueError("MLP width must be a positive integer")
-        parameters = (recipe["history"] * len(FEATURES) + 2) * width + 1
-        if parameters > 4_000_000 or recipe["batch_size"] * width > 16_000_000:
-            raise ValueError("Pilot MLP allows at most 4M parameters and 16M hidden activations per batch")
-        rate = float(recipe["parameters"]["learning_rate"])
-        if not np.isfinite(rate) or rate <= 0:
-            raise ValueError("MLP learning rate must be positive and finite")
-
+class TorchRegressor:
     def __init__(self, recipe, state=None):
         self.recipe = recipe
-        width = recipe["parameters"]["width"]
-        self.learning_rate = float(recipe["parameters"]["learning_rate"])
+        self.learning_rate = learning_rate(recipe)
         torch.manual_seed(recipe["seed"])
         self.device = recipe["device"]
         if self.device == "cuda" and not torch.cuda.is_available():
             raise ValueError("Requested training device CUDA is unavailable")
-        self.model = torch.nn.Sequential(
-            torch.nn.Flatten(), torch.nn.Linear(recipe["history"] * len(FEATURES), width),
-            torch.nn.ReLU(), torch.nn.Linear(width, 1),
-        ).to(self.device)
+        self.model = self.build(recipe).to(self.device)
         if state is not None:
             self.model.load_state_dict({key: torch.from_numpy(value) for key, value in state.items()})
 
-    def fit(self, train, validation_mse, deadline):
+    def fit(self, train, validation, validation_mse, deadline):
         best = Fit(None, "budget-stopped", {"epochs": []})
         if monotonic() >= deadline:
             return best
@@ -128,7 +116,7 @@ class MLP:
                 expected = torch.as_tensor(y, dtype=torch.float32, device=self.device)
                 loss = torch.nn.functional.mse_loss(prediction, expected)
                 if not bool(torch.isfinite(loss)):
-                    raise ValueError("Nonfinite MLP training loss")
+                    raise ValueError("Nonfinite neural training loss")
                 loss.backward()
                 optimizer.step()
             if monotonic() >= deadline:
@@ -156,4 +144,202 @@ class MLP:
         return self.model(torch.from_numpy(x).to(self.device)).flatten().cpu().numpy()
 
 
-MODELS = {"ridge": Ridge, "mlp": MLP}
+def learning_rate(recipe):
+    rate = float(recipe["parameters"]["learning_rate"])
+    if not np.isfinite(rate) or rate <= 0:
+        raise ValueError("Learning rate must be positive and finite")
+    return rate
+
+
+def integer_parameter(recipe, name, minimum, maximum):
+    value = recipe["parameters"][name]
+    if type(value) is not int or not minimum <= value <= maximum:
+        raise ValueError(f"{recipe['family']} {name} must be an integer from {minimum} to {maximum}")
+    return value
+
+
+class MLP(TorchRegressor):
+    @staticmethod
+    def validate(recipe):
+        width = integer_parameter(recipe, "width", 1, 4_000_000)
+        parameters = (recipe["history"] * len(FEATURES) + 2) * width + 1
+        if parameters > 4_000_000 or recipe["batch_size"] * width > 16_000_000:
+            raise ValueError("Pilot MLP allows at most 4M parameters and 16M hidden activations per batch")
+        learning_rate(recipe)
+
+    @staticmethod
+    def build(recipe):
+        width = recipe["parameters"]["width"]
+        return torch.nn.Sequential(
+            torch.nn.Flatten(), torch.nn.Linear(recipe["history"] * len(FEATURES), width),
+            torch.nn.ReLU(), torch.nn.Linear(width, 1),
+        )
+
+
+def sequence_shape(recipe, minimum_width=1):
+    learning_rate(recipe)
+    width = integer_parameter(recipe, "width", minimum_width, 128)
+    layers = integer_parameter(recipe, "layers", 1, 6)
+    if recipe["history"] > 256:
+        raise ValueError("Pilot sequence history is limited to 256 triggers")
+    if recipe["batch_size"] * recipe["history"] * width * layers > 4_000_000:
+        raise ValueError("Sequence recipe exceeds the pilot activation budget")
+    return width, layers
+
+
+class Mixer(TorchRegressor):
+    @staticmethod
+    def validate(recipe):
+        sequence_shape(recipe, minimum_width=8)
+        if recipe["history"] < 8:
+            raise ValueError("MLPLOB requires at least eight history steps to retain variation after compression")
+
+    @staticmethod
+    def build(recipe):
+        p = recipe["parameters"]
+        return MLPLOB(p["width"], p["layers"], recipe["history"], len(FEATURES),
+                      "KRAKEN", output_dim=1, feature_std_floor=1e-4)
+
+
+class TCN(TorchRegressor):
+    @staticmethod
+    def validate(recipe):
+        width, layers = sequence_shape(recipe)
+        kernel = integer_parameter(recipe, "kernel_size", 2, 7)
+        padded_steps = recipe["history"] * layers + (kernel - 1) * (2**layers - 1)
+        if 2 * recipe["batch_size"] * width * padded_steps > 4_000_000:
+            raise ValueError("TCN exceeds the pilot padded activation budget")
+
+    @staticmethod
+    def build(recipe):
+        p = recipe["parameters"]
+        return TemporalConvNet(p["width"], p["layers"], p["kernel_size"])
+
+
+class GRU(TorchRegressor):
+    @staticmethod
+    def validate(recipe):
+        sequence_shape(recipe)
+
+    @staticmethod
+    def build(recipe):
+        p = recipe["parameters"]
+        return WindowGRU(p["width"], p["layers"])
+
+
+class TLOB(TorchRegressor):
+    @staticmethod
+    def validate(recipe):
+        width, layers = sequence_shape(recipe, minimum_width=8)
+        history = recipe["history"]
+        heads = integer_parameter(recipe, "heads", 1, 8)
+        if history < 8 or history % heads or width % heads:
+            raise ValueError("TLOB needs history >= 8 and heads dividing both history and width")
+        if recipe["batch_size"] * heads * layers * (history**2 + width**2) > 16_000_000:
+            raise ValueError("TLOB exceeds the pilot attention budget")
+
+    @staticmethod
+    def build(recipe):
+        p = recipe["parameters"]
+        return DualAxisTLOB(recipe["history"], p["width"], p["layers"], p["heads"])
+
+
+class CatBoostDeadline:
+    def __init__(self, deadline):
+        self.deadline = deadline
+        self.iterations = 0
+
+    def after_iteration(self, info):
+        self.iterations = info.iteration
+        return monotonic() < self.deadline
+
+
+class CatBoost:
+    @staticmethod
+    def validate(recipe):
+        if recipe["device"] != "cpu" or recipe["epochs"] > 4096:
+            raise ValueError("Pilot CatBoost needs CPU and at most 4096 boosting rounds")
+        if recipe["seed"] > 2**31 - 1:
+            raise ValueError("CatBoost seed must fit a signed 32-bit integer")
+        integer_parameter(recipe, "depth", 1, 10)
+        learning_rate(recipe)
+
+    def __init__(self, recipe, state=None):
+        try:
+            from catboost import CatBoostError, CatBoostRegressor
+        except ModuleNotFoundError as error:
+            if error.name != "catboost":
+                raise
+            raise ValueError("CatBoost recipes require the trees extra") from error
+        self.recipe = recipe
+        self.error = CatBoostError
+        self.model = CatBoostRegressor(
+            iterations=recipe["epochs"], depth=recipe["parameters"]["depth"],
+            learning_rate=learning_rate(recipe), loss_function="RMSE", eval_metric="RMSE",
+            random_seed=recipe["seed"], thread_count=1, allow_writing_files=False,
+            allow_const_label=True, verbose=False,
+        )
+        if state is not None:
+            with TemporaryDirectory() as temp:
+                path = Path(temp) / "model.cbm"
+                path.write_bytes(state["cbm"].tobytes())
+                try:
+                    self.model.load_model(str(path), format="cbm")
+                except self.error as error:
+                    raise ValueError(str(error)) from error
+
+    def matrix(self, windows, deadline):
+        if monotonic() >= deadline:
+            return None
+        values = np.empty((len(windows.targets), windows.history * len(FEATURES)), dtype=np.float32)
+        for sl in batches(len(values), self.recipe["batch_size"]):
+            if monotonic() >= deadline:
+                return None
+            x, _ = windows.batch(sl)
+            values[sl] = x.reshape(len(x), -1)
+        return values
+
+    def fit(self, train, validation, validation_mse, deadline):
+        deadline_callback = CatBoostDeadline(deadline)
+        stopped = Fit(None, "budget-stopped", {})
+        elements = (len(train.targets) + len(validation.targets)) * train.history * len(FEATURES)
+        if elements > 32_000_000:
+            raise ValueError("CatBoost train and validation matrices exceed 32M values. Use a smaller slice or training cap.")
+        x = self.matrix(train, deadline)
+        if x is None:
+            return stopped
+        val = self.matrix(validation, deadline)
+        if val is None or monotonic() >= deadline:
+            return stopped
+        try:
+            self.model.fit(
+                x, train.targets["target_bps"],
+                eval_set=(val, validation.targets["target_bps"]), use_best_model=True,
+                callbacks=[deadline_callback],
+            )
+            stopped.details["iterations"] = deadline_callback.iterations
+            if monotonic() >= deadline:
+                return stopped
+            with TemporaryDirectory() as temp:
+                path = Path(temp) / "model.cbm"
+                self.model.save_model(str(path), format="cbm")
+                state = {"cbm": np.frombuffer(path.read_bytes(), dtype=np.uint8)}
+            if monotonic() >= deadline:
+                return stopped
+            return Fit(state, "completed", {
+                "iterations": deadline_callback.iterations,
+                "selected_iteration": self.model.get_best_iteration() + 1,
+                "tree_count": self.model.tree_count_,
+            })
+        except self.error as error:
+            raise ValueError(str(error)) from error
+
+    def predict(self, x):
+        try:
+            return self.model.predict(x.reshape(len(x), -1), thread_count=1)
+        except self.error as error:
+            raise ValueError(str(error)) from error
+
+
+MODELS = {"ridge": Ridge, "mlp": MLP, "mlplob": Mixer, "tcn": TCN,
+          "gru": GRU, "tlob": TLOB, "catboost": CatBoost}

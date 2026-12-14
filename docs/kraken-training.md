@@ -2,7 +2,8 @@
 
 The Kraken pipeline reconstructs BTC/USD Book10 from the local CryptoHFTData
 archive, trains on causal windows, and matches all validation predictions by
-UTC receipt timestamp. The pilot has an MLP, ridge, and a zero-return benchmark.
+UTC receipt timestamp. The full pilot preset covers ridge, MLP, MLPLOB, TCN,
+GRU, TLOB, and CatBoost, alongside the zero-return benchmark.
 To add a family, register an adapter in `inference_baselines.kraken.models`
 and declare it in a run recipe. The adapter validates the recipe before
 allocating model state. It fits on chronological normalized
@@ -11,7 +12,8 @@ The fit can use the provided validation MSE callback to select weights. Its
 result supplies a status and numeric checkpoint arrays. The shared pipeline
 owns source provenance, targets, normalization and scoring.
 
-Install with `uv sync --extra cpu --extra kraken`. The commands below assume
+Install with `uv sync --extra cpu --extra kraken --extra trees` for the
+full preset. The trees extra supplies CatBoost. The commands below assume
 the installed environment is active. Keep data and run directories outside
 checkouts. Set CPU BLAS thread environment variables before launching if
 changing the default of one.
@@ -72,9 +74,44 @@ Pilot roles both lie within the benchmark training dates. An explicit
 roles, including the agreed split and proposed one-day purges. Date boundaries
 are UTC. The final hold-out starts May 21 and is outside this CLI.
 
+## Full family preset
+
+Run the checked-in CPU recipes against any prepared pilot dataset. They use
+seed 42, a 16-trigger input, a 10-trigger target, and a 4,096-window training
+cap. All eligible validation windows are scored. With the full 4,096 training
+windows, limit the slice to 45,904 eligible validation windows for CatBoost.
+
+```sh
+inference-kraken train --data /runs/kraken-data --config src/inference_baselines/configs/kraken-family-pilot.json --output /runs/kraken-families
+inference-kraken verify --run /runs/kraken-families
+```
+
+| Family | Pilot implementation |
+|---|---|
+| Ridge and MLP | Flattened normalized windows |
+| MLPLOB | Existing mixer blocks and BiN with a scalar output |
+| TCN | Residual, causal convolutions with doubling dilation and final-position readout |
+| GRU | Window-local recurrent state and final-state readout |
+| TLOB | Compact dual-axis model with BiN, learned positions, standard multi-head attention across time and features, and a scalar head |
+| CatBoost | CPU regression over flattened windows with validation-selected tree count |
+
+The TLOB recipe preserves the two attention axes and final compression. It uses
+standard attention projections and omits the original classification head.
+Both MLPLOB and TLOB require at least eight history steps and eight hidden
+features so the final compression retains at least two values along each axis.
+[Reference TLOB implementation](https://github.com/LeonardoBerti00/TLOB/blob/f1c0af4d81067978914361766db0457a7d8b6a46/models/tlob.py)
+
+CatBoost interprets `epochs` as boosting rounds. It selects a tree count by
+validation RMSE on the same IDs used by the shared evaluator, and stores its
+native CBM bytes inside `model.npz`. The CPU fit checks its time budget between
+boosting rounds. Its two in-memory feature matrices have a combined 32-million
+value limit. Keep development slices and the training cap within that limit.
+[CatBoost fit documentation](https://catboost.ai/docs/en/concepts/python-reference_catboostregressor_fit)
+
 ## Fit and verify
 
-Save a run configuration with an explicit horizon and per-recipe budgets.
+For a smaller MLP/ridge run, save a configuration with an explicit horizon and
+per-recipe budgets.
 
 ```json
 {

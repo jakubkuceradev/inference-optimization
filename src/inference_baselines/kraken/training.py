@@ -1,5 +1,6 @@
 """Matched validation, fit budgets and reloadable forecast artifacts."""
 
+from importlib.metadata import PackageNotFoundError, version
 import math
 import os
 from pathlib import Path
@@ -103,7 +104,7 @@ def model_run(root, recipe, corpus, records, normalizer, zero):
         def validation_mse(predict, deadline):
             return score(predict, validation, recipe["batch_size"], deadline=deadline)[0]
 
-        result = model.fit(train_windows, validation_mse, deadline)
+        result = model.fit(train_windows, validation, validation_mse, deadline)
         report.update(status=result.status, fit=result.details, fit_seconds=monotonic() - started)
         if result.state is not None:
             clean = family(recipe, result.state)
@@ -156,8 +157,14 @@ def train(data, config, output):
     history = max(recipe["history"] for recipe in recipes)
     output = external(output)
     corpus = Dataset(data)
+    software = provenance()
+    if any(recipe["family"] == "catboost" for recipe in recipes):
+        try:
+            software["dependency_versions"]["catboost"] = version("catboost")
+        except PackageNotFoundError:
+            software["dependency_versions"]["catboost"] = None
     bindings = {"dataset_sha256": digest(corpus.path / "dataset.json"),
-                "config": config, "software": provenance(),
+                "config": config, "software": software,
                 "blas_thread_env": {key: os.environ.get(key) for key in ("OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "OMP_NUM_THREADS")}}
     if output.exists():
         with lock(output.with_name(output.name + ".lock"), exclusive=False):

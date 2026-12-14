@@ -3,11 +3,12 @@ import torch
 from torch import nn
 
 class BiN(nn.Module):
-    def __init__(self, d1, t1):
+    def __init__(self, d1, t1, feature_std_floor=None):
         super().__init__()
         self.repairs = 0
         self.t1 = t1
         self.d1 = d1
+        self.feature_std_floor = feature_std_floor
 
         bias1 = torch.Tensor(t1, 1)
         self.B1 = nn.Parameter(bias1)
@@ -64,6 +65,8 @@ class BiN(nn.Module):
         x1 = torch.reshape(x1, (x1.shape[0], x1.shape[1], 1))
 
         std = torch.std(x, dim=1)
+        if self.feature_std_floor is not None:
+            std = torch.where(std < self.feature_std_floor, 1, std)
         std = torch.reshape(std, (std.shape[0], std.shape[1], 1))
 
         op1 = x1 @ T1.T

@@ -236,7 +236,7 @@ class KrakenPipelineTest(unittest.TestCase):
         ridge = Ridge({"batch_size": 1, "parameters": {"alpha": 1}})
         with patch("inference_baselines.kraken.models.monotonic", side_effect=[0, 0, 2]), \
                 patch("numpy.linalg.solve", side_effect=AssertionError("solve after fit deadline")):
-            result = ridge.fit(train, None, deadline=1)
+            result = ridge.fit(train, None, None, deadline=1)
         self.assertEqual(result.status, "budget-stopped")
         self.assertIsNone(result.state)
 
@@ -264,7 +264,7 @@ class KrakenPipelineTest(unittest.TestCase):
         losses = iter([2.0, 1.0])
         with patch("inference_baselines.kraken.models.monotonic", side_effect=lambda: clock[0]), \
                 patch.object(model.model, "state_dict", side_effect=checkpoint_state):
-            result = model.fit(train, lambda *_: next(losses), deadline=1)
+            result = model.fit(train, None, lambda *_: next(losses), deadline=1)
         self.assertEqual(result.status, "budget-stopped")
         self.assertEqual(result.details["selected_epoch"], 1)
         for key, values in result.state.items():
@@ -287,6 +287,81 @@ class KrakenPipelineTest(unittest.TestCase):
 
         order = np.concatenate(list(shuffled_batches(151234, 512, BoundedRNG(), deadline=float("inf"))))
         np.testing.assert_array_equal(np.sort(order), np.arange(151234))
+
+    def test_book_mixers_predict_finite_returns_from_constant_windows(self):
+        from inference_baselines.kraken.models import MODELS
+
+        window = np.zeros((2, 16, 40), dtype=np.float32)
+        for family in ("mlplob", "tlob"):
+            with self.subTest(family=family):
+                recipe = {"history": 16, "batch_size": 2, "seed": 42, "device": "cpu",
+                          "parameters": {"width": 16, "layers": 1, "heads": 2, "learning_rate": 0.001}}
+                prediction = MODELS[family](recipe).predict(window)
+                self.assertEqual(prediction.shape, (2,))
+                self.assertTrue(np.isfinite(prediction).all())
+
+    def family_fixture(self, families):
+        for hour, base in ((0, 10000), (2, 20000)):
+            start = self.t0 + hour * self.hour
+            if hour == 0:
+                start += self.hour - 900_000_000
+            else:
+                start += 10_000_000
+            rows = self.snapshot(start, base)
+            for i in range(1, 49):
+                stamp = start + i * 10_000_000
+                rows.extend([self.update(stamp, base, i % 2), self.update(stamp, base - 1, i + 1)])
+            self.put(hour, rows)
+        # Second train hour is declared missing. Both complete histories and
+        # their endpoints lie in the first hour.
+        data = self.prepare("data")
+        preset = Path(__file__).resolve().parents[1] / "src/inference_baselines/configs/kraken-family-pilot.json"
+        config = json.loads(preset.read_text())
+        config["recipes"] = [recipe for recipe in config["recipes"] if recipe["family"] in families]
+        config_path = self.root / "recipes.json"
+        config_path.write_text(json.dumps(config))
+        run = self.root / "family-run"
+        self.invoke("train", "--data", data, "--config", config_path, "--output", run)
+        report = json.loads((run / "run.json").read_text())
+        verified = json.loads(self.invoke("verify", "--run", run).stdout)
+        self.assertEqual(set(verified), families)
+        expected = np.load(run / "validation-targets.npy")
+        self.assertGreater(len(expected), 0)
+        for family in families | {"zero"}:
+            with self.subTest(family=family):
+                self.assertEqual(report["models"][family]["status"], "completed")
+                predictions = np.load(run / family / "predictions.npy")
+                for field in ("id", "endpoint", "target_bps"):
+                    np.testing.assert_array_equal(predictions[field], expected[field])
+                self.assertTrue(np.isfinite(predictions["prediction_bps"]).all())
+        return run, report
+
+    def test_preset_neural_recipes_train_and_reload_with_matched_targets(self):
+        self.family_fixture({"ridge", "mlp", "mlplob", "tcn", "gru", "tlob"})
+
+    @unittest.skipUnless(importlib.util.find_spec("catboost"), "Trees extra is required")
+    def test_catboost_native_checkpoint_reloads_with_matched_targets(self):
+        run, report = self.family_fixture({"catboost"})
+        self.assertIn("catboost", report["bindings"]["software"]["dependency_versions"])
+        with np.load(run / "catboost/model.npz", allow_pickle=False) as checkpoint:
+            self.assertEqual(checkpoint["cbm"].dtype, np.dtype("uint8"))
+
+    def test_sequence_recipes_reject_collapsed_mixers_and_oversized_tcn(self):
+        from inference_baselines.kraken.models import MODELS
+
+        for family in ("mlplob", "tlob"):
+            recipe = {"history": 4, "batch_size": 2, "family": family,
+                      "parameters": {"width": 16, "layers": 1, "heads": 2, "learning_rate": 0.001}}
+            with self.subTest(family=family), self.assertRaisesRegex(ValueError, "history"):
+                MODELS[family].validate(recipe)
+            recipe["history"] = 16
+            recipe["parameters"]["width"] = 4
+            with self.subTest(family=family), self.assertRaisesRegex(ValueError, "width"):
+                MODELS[family].validate(recipe)
+        tcn = {"history": 64, "batch_size": 40, "family": "tcn",
+               "parameters": {"width": 128, "layers": 6, "kernel_size": 7, "learning_rate": 0.001}}
+        with self.assertRaisesRegex(ValueError, "padded activation budget"):
+            MODELS["tcn"].validate(tcn)
 
     def test_bad_source_hash_does_not_publish_dataset(self):
         self.fixture()
