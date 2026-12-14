@@ -503,6 +503,49 @@ class KrakenPipelineTest(unittest.TestCase):
             for shared in ("inputs.bin", "schedule.bin", "mapping.npy"):
                 self.assertEqual(digest(outputs["mlp"] / shared), digest(outputs[recipe] / shared))
 
+    @unittest.skipUnless(importlib.util.find_spec("catboost"), "Trees extra is required")
+    def test_native_replay_pairs_tabular_anchors_across_runtimes(self):
+        headers = Path(os.environ.get("ORT_INCLUDE_DIR", "/nonexistent"))
+        if not (headers / "onnxruntime_cxx_api.h").is_file():
+            self.skipTest("Native replay requires ORT_INCLUDE_DIR")
+        from inference_baselines.replay.trace import UINT64
+
+        run, _ = self.family_fixture({"ridge", "catboost"})
+        trace = self.root / "trace"
+        trace.mkdir()
+        schedule = trace / "arrivals.bin"
+        arrivals = [995000000, 1000000000, 1000000000, 1000000001, 2000000010]
+        schedule.write_bytes(b"".join(UINT64.pack(t) for t in arrivals))
+        (trace / "trace.json").write_text(json.dumps({
+            "version": 1, "trigger_count": len(arrivals), "schedule_sha256": digest(schedule),
+        }))
+        cpu = str(min(os.sched_getaffinity(0)))
+        common = [sys.executable, "-m", "inference_baselines.replay", "run-kraken",
+                  "--trace", str(trace), "--data", str(self.root / "data"),
+                  "--model-run", str(run), "--cpu", cpu, "--warmup", "2"]
+        outputs = {}
+        for recipe, expected_backends in (("ridge", {"native-ridge", "onnxruntime"}),
+                                          ("catboost", {"native-catboost", "onnxruntime"})):
+            out = self.root / f"timing-{recipe}"
+            result = subprocess.run([*common, "--recipe", recipe, "--output", str(out)],
+                                    capture_output=True, text=True, timeout=60)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            report = json.loads((out / "run.json").read_text())
+            self.assertEqual(report["scored_distinct"], 3)
+            self.assertEqual(len(report["captures"]), 12)
+            self.assertEqual(len(report["paired_forecasts"]), 6)
+            self.assertEqual({job["backend"] for job in report["captures"]}, expected_backends)
+            reference = np.load(out / "reference.npy")
+            tolerance = report["workload"]["forecast_tolerance"]
+            for job in report["captures"]:
+                records = np.fromfile(out / job["file"], dtype="<u8").reshape(-1, 6)
+                np.testing.assert_array_equal(records[:, 0], arrivals[:4])
+                np.testing.assert_allclose(records[:, -1].astype("<u4").view("<f4"), reference, **tolerance)
+                self.assertEqual(job["completed"], 4)
+            outputs[recipe] = out
+        for shared in ("inputs.bin", "schedule.bin", "mapping.npy"):
+            self.assertEqual(digest(outputs["ridge"] / shared), digest(outputs["catboost"] / shared))
+
     def test_preset_neural_recipes_train_and_reload_with_matched_targets(self):
         self.family_fixture({"ridge", "mlp", "mlplob", "tcn", "gru", "tlob"})
 

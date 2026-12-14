@@ -33,7 +33,7 @@ def main():
     kraken.add_argument("--data", required=True, type=Path)
     kraken.add_argument("--model-run", required=True, type=Path)
     kraken.add_argument("--recipe", required=True)
-    kraken.add_argument("--backend", choices=("native-mlp", "onnxruntime"))
+    kraken.add_argument("--backend", choices=("native-mlp", "native-ridge", "native-catboost", "onnxruntime"))
     kraken.add_argument("--output", required=True)
     kraken.add_argument("--cpu", required=True, type=int)
     kraken.add_argument("--repeats", type=int, default=3)

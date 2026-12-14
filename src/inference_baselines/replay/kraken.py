@@ -1,9 +1,12 @@
 """Match a trained Kraken checkpoint across native CPU runtimes on one paced segment."""
 
+import json
 import os
 from pathlib import Path
 import shlex
+import struct
 import subprocess
+from tempfile import TemporaryDirectory
 
 from ..common import configure, digest, read_json, write_json
 from ..locking import activity
@@ -11,8 +14,10 @@ from .report import fifo, paced_requests, read_records, summary
 from .run import TOLERANCE, environment
 from .trace import load_trace, select_segments
 
-BACKENDS = ("native-mlp", "onnxruntime")
+BACKENDS = ("native-mlp", "native-ridge", "native-catboost", "onnxruntime")
 FAMILY_BACKENDS = {
+    "ridge": ("native-ridge", "onnxruntime"),
+    "catboost": ("native-catboost", "onnxruntime"),
     "mlp": ("native-mlp", "onnxruntime"),
     "mlplob": ("onnxruntime",),
     "tcn": ("onnxruntime",),
@@ -25,12 +30,44 @@ MAX_INPUT_VALUES = 16_000_000
 def select_backends(family, requested=None):
     supported = FAMILY_BACKENDS.get(family)
     if supported is None:
-        raise ValueError("select a fitted Kraken neural recipe (mlp, mlplob, tcn, gru, or tlob)")
+        raise ValueError("select a fitted Kraken recipe (ridge, catboost, mlp, mlplob, tcn, gru, or tlob)")
     if requested is None:
         return supported
     if requested not in supported:
         raise ValueError(f"backend {requested} does not support family {family}")
     return (requested,)
+
+
+def export_catboost_binary(cb_model, destination):
+    with TemporaryDirectory() as temp:
+        json_path = Path(temp) / "model.json"
+        cb_model.save_model(str(json_path), format="json")
+        payload = json.loads(json_path.read_text())
+    scale_and_bias = payload.get("scale_and_bias", [1.0, [0.0]])
+    scale = float(scale_and_bias[0])
+    biases = scale_and_bias[1]
+    if len(biases) != 1:
+        raise ValueError("native CatBoost replay supports scalar regression only")
+    bias = float(biases[0])
+    trees = payload["oblivious_trees"]
+    parameter_count = 0
+    with destination.open("wb") as stream:
+        stream.write(struct.pack("<Idd", len(trees), scale, bias))
+        for tree in trees:
+            splits = tree["splits"]
+            leaves = tree["leaf_values"]
+            depth = len(splits)
+            if len(leaves) != (1 << depth):
+                raise ValueError("CatBoost oblivious tree leaf count does not match depth")
+            stream.write(struct.pack("<I", depth))
+            for split in splits:
+                if split.get("split_type") != "FloatFeature":
+                    raise ValueError("native CatBoost replay supports float splits only")
+                stream.write(struct.pack("<If", int(split["float_feature_index"]), float(split["border"])))
+            for leaf in leaves:
+                stream.write(struct.pack("<d", float(leaf)))
+            parameter_count += len(leaves) + depth
+    return parameter_count
 
 
 def export_workload(root, dataset_path, model_run, name, first, stop, backend=None, forecast_atol=None):
@@ -50,7 +87,7 @@ def export_workload(root, dataset_path, model_run, name, first, stop, backend=No
         raise ValueError("the timing pilot requires a development dataset")
     recipe = next((r for r in run["bindings"]["config"]["recipes"] if r["name"] == name), None)
     if recipe is None or recipe["family"] not in FAMILY_BACKENDS or "validation" not in run["models"][name]:
-        raise ValueError("select a fitted Kraken neural recipe (mlp, mlplob, tcn, gru, or tlob)")
+        raise ValueError("select a fitted Kraken recipe (ridge, catboost, mlp, mlplob, tcn, gru, or tlob)")
     backends = select_backends(recipe["family"], backend)
     count, history = stop - first, recipe["history"]
     if count * history * len(FEATURES) > MAX_INPUT_VALUES:
@@ -80,19 +117,52 @@ def export_workload(root, dataset_path, model_run, name, first, stop, backend=No
         raise ValueError("nonfinite normalized Kraken inputs")
 
     checkpoint = model_run / name / "model.npz"
+    family = recipe["family"]
     with np.load(checkpoint, allow_pickle=False) as state:
-        model = MODELS[recipe["family"]]({**recipe, "device": "cpu"}, dict(state))
+        model = MODELS[family]({**recipe, "device": "cpu"}, dict(state))
         if "native-mlp" in backends:
             weights = ("1.weight", "1.bias", "3.weight", "3.bias")
             with (root / "weights.bin").open("wb") as stream:
                 for key in weights:
                     np.asarray(state[key], dtype="<f4").tofile(stream)
+        elif "native-ridge" in backends:
+            np.asarray(state["coefficients"], dtype="<f8").tofile(root / "weights.bin")
 
-    expected = np.concatenate([model.predict(inputs[sl]) for sl in batches(count, recipe["batch_size"])])
+    expected = np.concatenate([model.predict(inputs[sl]) for sl in batches(count, recipe["batch_size"])]).astype(np.float32)
     if not np.isfinite(expected).all():
         raise ValueError("nonfinite checkpoint forecasts")
-    if "onnxruntime" in backends:
-        export(model.model.eval(), (1, history, len(FEATURES)), root, output_name="forecast")
+    if family == "catboost":
+        if "native-catboost" in backends:
+            parameter_count = export_catboost_binary(model.model, root / "catboost.bin")
+        else:
+            parameter_count = int(model.model.tree_count_)
+        if "onnxruntime" in backends:
+            import onnx
+
+            onnx_path = root / "model.onnx"
+            model.model.save_model(str(onnx_path), format="onnx")
+            graph = onnx.load(str(onnx_path))
+            in_dims = graph.graph.input[0].type.tensor_type.shape.dim
+            in_dims[0].dim_value = 1
+            out_shape = graph.graph.output[0].type.tensor_type.shape
+            del out_shape.dim[:]
+            out_shape.dim.add().dim_value = 1
+            out_shape.dim.add().dim_value = 1
+            onnx.save(graph, str(onnx_path))
+    elif family == "ridge":
+        parameter_count = int(len(model.state["coefficients"]))
+        if "onnxruntime" in backends:
+            import torch
+
+            linear = torch.nn.Sequential(torch.nn.Flatten(), torch.nn.Linear(history * len(FEATURES), 1))
+            with torch.no_grad():
+                linear[1].weight.copy_(torch.as_tensor(model.state["coefficients"][:-1], dtype=torch.float32).unsqueeze(0))
+                linear[1].bias.copy_(torch.as_tensor([model.state["coefficients"][-1]], dtype=torch.float32))
+            export(linear.eval(), (1, history, len(FEATURES)), root, output_name="forecast")
+    else:
+        parameter_count = int(sum(p.numel() for p in model.model.parameters()))
+        if "onnxruntime" in backends:
+            export(model.model.eval(), (1, history, len(FEATURES)), root, output_name="forecast")
     inputs.astype("<f4", copy=False).tofile(root / "inputs.bin")
     np.save(root / "reference.npy", expected)
     mapping = np.empty(count, dtype=[("trace_id", "<u8"), ("kraken_id", "<i8")])
@@ -107,7 +177,7 @@ def export_workload(root, dataset_path, model_run, name, first, stop, backend=No
         "dataset_sha256": dataset_hash, "source_run_sha256": digest(model_run / "run.json"),
         "checkpoint_sha256": digest(checkpoint), "normalizer_sha256": digest(normalizer_path),
         "recipe": recipe, "backends": list(backends),
-        "parameter_count": int(sum(p.numel() for p in model.model.parameters())),
+        "parameter_count": parameter_count,
         "role": "validation", "source_scope": corpus.manifest["scope"],
         "segment_id": int(shard["segment"][begin]), "kraken_ids_ns": [int(targets["id"][0]), int(targets["id"][-1])],
         "input_shape": [1, history, len(FEATURES)], "input_dtype": "little-endian float32",
@@ -191,7 +261,12 @@ def run_kraken(args, output):
             shift = repeat % len(configurations)
             for backend, mode in configurations[shift:] + configurations[:shift]:
                 raw_name = f"r{repeat}-{backend}-{mode}.bin"
-                model_file = "weights.bin" if backend == "native-mlp" else "model.onnx"
+                if backend in ("native-mlp", "native-ridge"):
+                    model_file = "weights.bin"
+                elif backend == "native-catboost":
+                    model_file = "catboost.bin"
+                else:
+                    model_file = "model.onnx"
                 width = workload["recipe"]["parameters"]["width"] if backend == "native-mlp" else 0
                 subprocess.run([
                     str(root / "kraken-replay-worker"), str(root / "schedule.bin"), str(root / "inputs.bin"),
@@ -207,7 +282,7 @@ def run_kraken(args, output):
                 captures.append({"repeat": repeat, "backend": backend, "mode": mode, **job, **stats})
             if len(backends) == 2:
                 for mode in ("paced", "back-to-back"):
-                    native, ort = (forecasts[backend, mode] for backend in BACKENDS)
+                    native, ort = (forecasts[backend, mode] for backend in backends)
                     difference = np.abs(native.astype(np.float64) - ort)
                     limits = workload["forecast_tolerance"]
                     if np.any(difference > limits["atol"] + limits["rtol"] * np.minimum(np.abs(native), np.abs(ort))):
