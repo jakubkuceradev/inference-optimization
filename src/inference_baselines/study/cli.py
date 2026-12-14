@@ -8,6 +8,7 @@ import sys
 import time
 
 from ..common import configure, external, read_json, write_json
+from ..locking import activity
 
 
 def worker(command, args, python=None):
@@ -52,6 +53,29 @@ def filtered(frozen,model):
     return jobs
 
 
+def benchmark_command(args):
+    with activity():
+        configure(1, args.cpu)
+        from .store import study
+        frozen = study(args.study)
+        jobs = filtered(frozen, args.model)
+        if args.worker:
+            from .evidence import benchmark
+    if args.worker:
+        # The benchmark takes an exclusive lock for measurement setup and timing.
+        result = benchmark(frozen, jobs[0], args.device, args.ort_include)
+        print(json.dumps(result, indent=2, allow_nan=False))
+        return
+    for job in jobs:
+        arguments = ["--study", args.study, "--device", args.device,
+                     "--model", job["config"]["id"], "--worker", "--cpu", str(args.cpu)]
+        if args.ort_include:
+            arguments += ["--ort-include", args.ort_include]
+        code = worker("benchmark", arguments, args.python)
+        if code:
+            raise SystemExit(code)
+
+
 def main(argv=None):
     parser=argparse.ArgumentParser(prog="inference-study")
     commands=parser.add_subparsers(dest="command",required=True)
@@ -76,7 +100,9 @@ def main(argv=None):
         code=worker(original[0],original[1:],args.python)
         if code: raise SystemExit(code)
         return
-    if cmd in ("preflight","_fit","evaluate","benchmark","profile"):
+    if cmd == "benchmark":
+        return benchmark_command(args)
+    if cmd in ("preflight","_fit","evaluate","profile"):
         configure(1,getattr(args,"cpu",None))
     from .data import Development, prepare, synthetic
     from .plan import describe, load
@@ -104,16 +130,14 @@ def main(argv=None):
             frozen=study(args.study)
             for job in filtered(frozen,args.model):
                 arguments=["--study",args.study,"--device",args.device,"--model",job["config"]["id"],"--worker"]
-                if cmd=="benchmark": arguments += ["--cpu",str(args.cpu)]
                 if cmd=="profile": arguments += ["--calls",str(args.calls)]
                 if getattr(args,"ort_include",None): arguments += ["--ort-include",args.ort_include]
                 code=worker(cmd,arguments,args.python)
                 if code: raise SystemExit(code)
             return
-        from .evidence import evaluate,benchmark,profile
+        from .evidence import evaluate,profile
         frozen=study(args.study); job=filtered(frozen,args.model)[0]
         if cmd=="evaluate": result=evaluate(frozen,job,args.device,args.ort_include)
-        elif cmd=="benchmark": result=benchmark(frozen,job,args.device,args.ort_include)
         else:
             if args.calls<=0: raise ValueError("Positive profile call count required")
             result=profile(frozen,job,args.device,args.calls)

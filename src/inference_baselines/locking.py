@@ -18,8 +18,9 @@ def lock(path, exclusive=True):
         if exclusive:
             stream.seek(0); stream.truncate()
             stream.write(f"{socket.gethostname()} pid={os.getpid()}\n"); stream.flush()
-        try: yield
-        finally: fcntl.flock(stream, fcntl.LOCK_UN)
+        # The open file description keeps the lock while an explicitly passed
+        # descriptor is still alive in a worker process.
+        yield stream.fileno()
 
 
 def activity(measurement=False):

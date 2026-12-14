@@ -6,10 +6,11 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 
 from inference_baselines.common import digest
-from inference_baselines.locking import activity
+from inference_baselines.locking import activity, lock
 from inference_baselines.replay.report import Observation, fifo, paced_requests, summary
 
 
@@ -45,6 +46,46 @@ class ReplayTest(unittest.TestCase):
                     result = self.cli(*args, "--output", output, succeeds=False)
                     self.assertIn("activity is locked", result.stderr)
                     self.assertFalse(output.exists())
+            for worker_args in ([], ["--worker"]):
+                with self.subTest(study_worker=bool(worker_args)):
+                    result = subprocess.run(
+                        [sys.executable, "-m", "inference_baselines.study.cli", "benchmark",
+                         "--study", str(self.root / "missing"), "--device", "cpu",
+                         "--cpu", str(min(os.sched_getaffinity(0))), *worker_args],
+                        capture_output=True, text=True, timeout=30,
+                    )
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn("activity is locked", result.stderr)
+
+    def test_inherited_activity_lock_outlives_the_coordinator(self):
+        path = self.root / "lease.lock"
+        coordinator = """
+import subprocess
+import sys
+from inference_baselines.locking import lock
+
+with lock(sys.argv[1]) as lease:
+    subprocess.Popen(["sleep", "1.5"], pass_fds=(lease,))
+    print("ready", flush=True)
+    sys.stdin.readline()
+"""
+        with subprocess.Popen([sys.executable, "-c", coordinator, str(path)],
+                              stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                              text=True) as process:
+            self.assertEqual(process.stdout.readline().strip(), "ready")
+            process.kill()
+            process.wait(timeout=5)
+            with self.assertRaisesRegex(RuntimeError, "activity is locked"):
+                with lock(path):
+                    pass
+        for _ in range(60):
+            try:
+                with lock(path):
+                    break
+            except RuntimeError:
+                time.sleep(0.05)
+        else:
+            self.fail("worker did not release its inherited lock")
 
     def test_prepare_preserves_ns_and_coalesces_final_state(self):
         source = self.source(["34200.0", "34200.000000001", "34200.000000001",

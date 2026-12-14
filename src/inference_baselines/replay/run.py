@@ -78,11 +78,11 @@ def planned_jobs(segments, count, repeats):
 
 
 def run(trace, output, cpu, repeats, warmup, window_ms, lead_in_ms):
-    with activity(measurement=True):
-        capture(trace, output, cpu, repeats, warmup, window_ms, lead_in_ms)
+    with activity(measurement=True) as lease:
+        capture(trace, output, cpu, repeats, warmup, window_ms, lead_in_ms, lease)
 
 
-def capture(trace, output, cpu, repeats, warmup, window_ms, lead_in_ms):
+def capture(trace, output, cpu, repeats, warmup, window_ms, lead_in_ms, lease):
     if cpu not in os.sched_getaffinity(0):
         raise ValueError(f"CPU {cpu} is outside the process affinity set")
     if repeats < 3 or warmup < 1 or window_ms < 1 or lead_in_ms < 0:
@@ -126,11 +126,12 @@ def capture(trace, output, cpu, repeats, warmup, window_ms, lead_in_ms):
             raw = output / filename
             temporary = raw.with_suffix(".partial")
             window = windows[name]
+            # Keep the host lock held if the coordinator is killed during replay.
             subprocess.run([
                 str(output / "replay-worker"), str(output / "schedule.bin"), str(temporary),
                 job["mode"], job["backend"], job["stamps"], str(cpu), str(warmup),
                 str(window["first"]), str(window["stop"]),
-            ], check=True)
+            ], check=True, pass_fds=(lease,))
             if temporary.stat().st_size != RECORD.size * job["scheduled"]:
                 raise ValueError(f"worker returned an incomplete capture for {filename}")
             temporary.rename(raw)
